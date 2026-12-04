@@ -113,8 +113,8 @@ export function parseForkResponse(
         : 'decision'
 
     if (inferredKind === 'belief') {
-      const claim = clamp(item.claim, 112)
-      const counterClaim = clamp(item.counterClaim, 112)
+      const claim = clamp(item.claim, 160)
+      const counterClaim = clamp(item.counterClaim, 160)
       const fingerprint = clamp(item.fingerprint || claim, 40)
       if (!claim || !counterClaim) continue
       if (claim.toLowerCase() === counterClaim.toLowerCase()) continue

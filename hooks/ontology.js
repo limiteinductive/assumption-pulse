@@ -469,6 +469,7 @@ export function buildForkPrompt({
   altitude = ALTITUDES[0],
   allowDecision = false,
   highTension = false,
+  pendingCount = 0,
   reason = 'interval',
 }) {
   const eventsBlock =
@@ -495,17 +496,22 @@ export function buildForkPrompt({
     ? 'Tension boost: the user aligned with the last few cards. Dig deeper for a genuinely uncomfortable, lower-confidence, or surprising belief—still return {"cards":[]} if none exists.'
     : 'Uncertainty bar: ONLY emit a belief if your confidence in it is <= 75% (or being wrong would quietly waste significant effort). Drop anything a user would obviously nod yes to.'
 
+  const cadenceLine =
+    pendingCount === 0
+      ? 'The user is actively watching while you work and their queue is EMPTY—dig into the current work, environment, user habits, or bigger frame to surface 1 to 2 genuinely non-obvious hidden assumptions (still return {"cards":[]} if nothing real exists; never emit boilerplate).'
+      : 'The user already has cards queued—surface 0 to 2 cards only if genuinely new, non-obvious assumptions just surfaced (returning {"cards":[]} is fine).'
+
   const schemaBlock = allowDecision
     ? [
         'Return strict JSON inside {"cards":[...]} (prefer "belief"; at most ONE "decision" card ONLY if an irreducible architectural fork cannot be stated better as a belief):',
         '{"cards":[',
-        '  {"kind":"belief","claim":"<positive assumption <= 105 chars>","counterClaim":"<mutually exclusive positive rival <= 105 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 72 chars","ifOther":"what changes if rival holds"},',
-        '  {"kind":"decision","title":"<= 64 chars","poleA":"<= 80 chars","poleB":"<= 80 chars","agentLeaning":"A|B|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 72 chars","ifOther":"what changes if other pole is picked"}',
+        '  {"kind":"belief","claim":"<positive assumption <= 125 chars>","counterClaim":"<mutually exclusive positive rival <= 125 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 80 chars","ifOther":"what changes if rival holds"},',
+        '  {"kind":"decision","title":"<= 64 chars","poleA":"<= 80 chars","poleB":"<= 80 chars","agentLeaning":"A|B|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 80 chars","ifOther":"what changes if other pole is picked"}',
         ']}',
       ].join('\n')
     : [
         'Emit ONLY "belief" cards inside {"cards":[...]} (do NOT emit "decision" cards in this probe):',
-        '{"cards":[{"kind":"belief","claim":"<positive assumption <= 105 chars>","counterClaim":"<mutually exclusive positive rival <= 105 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 72 chars","ifOther":"what changes if rival holds"}]}',
+        '{"cards":[{"kind":"belief","claim":"<positive assumption <= 125 chars>","counterClaim":"<mutually exclusive positive rival <= 125 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 80 chars","ifOther":"what changes if rival holds"}]}',
       ].join('\n')
 
   return [
@@ -513,7 +519,7 @@ export function buildForkPrompt({
     '',
     'Your job is NOT to ask surface micro-decisions ("Should button X do A or B?", "Which tab?", "Which flag name?").',
     'Instead, EXCAVATE ONE LEVEL DEEPER: start from concrete work you just did, ask "what non-obvious, unstated BELIEF about the user, their real-world environment, the horizon, or the problem frame has to be true for this work to make sense?", and emit 0 to 2 atomic cards.',
-    'Returning {"cards":[]} is the DEFAULT whenever nothing genuinely surprising and consequential surfaced.',
+    cadenceLine,
     '',
     'Domain-neutral examples across the 3 altitudes (notice every claim is user-judgeable, NOT a library API fact the agent should just look up):',
     '- [mechanism] claim="Production traffic stays below ~10k rows per tenant, so in-memory aggregation is safe." / counterClaim="Enterprise tenants already exceed ~100k rows and will choke in-memory aggregation."',

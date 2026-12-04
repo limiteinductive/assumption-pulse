@@ -18,9 +18,14 @@ import {
 
 const PANE_ID = 'assumption-pulse'
 const TOOL_NAME_FALLBACK = 'mcp__assumption-pulse__check_assumptions'
-const TOOL_FORK_INTERVAL = 4
-const MIN_FORK_COOLDOWN_MS = 25_000
-const TURN_COMPLETE_COOLDOWN_MS = 12_000
+const TOOL_FORK_INTERVAL = 3
+const MIN_FORK_COOLDOWN_MS = 15_000
+const REFILL_COOLDOWN_MS = 8_000
+const TURN_COMPLETE_COOLDOWN_MS = 10_000
+const HEARTBEAT_INTERVAL_MS = 15_000
+const HEARTBEAT_TARGET_PENDING = 3
+const ACTIVE_TURN_IDLE_LIMIT_MS = 180_000
+const FORK_TIMEOUT_MS = 45_000
 const ANSWER_LOCK_MS = 300
 const MAX_RECENT_EVENTS = 16
 const MAX_COVERED_HISTORY = 40
@@ -56,8 +61,12 @@ let recentEvents = []
 let turnIndex = 0
 let toolStepCount = 0
 let toolsThisTurn = 0
+let turnActive = false
+let lastActivityAt = -Infinity
 let lastForkAt = -Infinity
+let lastForkStep = 0
 let forkInFlight = false
+let heartbeatTimer = null
 let paneOpen = false
 let userDismissedPane = false
 let activeTab = 'queue' // 'queue' | 'log'
@@ -112,7 +121,10 @@ function resetSessionState() {
   turnIndex = 0
   toolStepCount = 0
   toolsThisTurn = 0
+  turnActive = false
+  lastActivityAt = -Infinity
   lastForkAt = -Infinity
+  lastForkStep = 0
   forkInFlight = false
   userDismissedPane = false
   activeTab = 'queue'
@@ -358,15 +370,59 @@ async function openPaneSafe($, { focus = false } = {}) {
   }
 }
 
+async function touchActivity($) {
+  try {
+    lastActivityAt = await $.clock.now()
+  } catch {
+    lastActivityAt = Date.now()
+  }
+}
+
+function startHeartbeat($) {
+  if (heartbeatTimer) {
+    try {
+      heartbeatTimer.cancel()
+    } catch {
+      // Ignore cancel errors
+    }
+    heartbeatTimer = null
+  }
+  try {
+    heartbeatTimer = $.clock.every(HEARTBEAT_INTERVAL_MS, async () => {
+      try {
+        if (!turnActive || userDismissedPane || forkInFlight) return
+        if (pending.length >= HEARTBEAT_TARGET_PENDING) return
+        let now = 0
+        try {
+          now = await $.clock.now()
+        } catch {
+          now = Date.now()
+        }
+        // Safety guard: stop pulsing if no session activity for 3+ minutes
+        if (lastActivityAt !== -Infinity && now - lastActivityAt > ACTIVE_TURN_IDLE_LIMIT_MS) {
+          turnActive = false
+          return
+        }
+        await runFork($, 'heartbeat')
+      } catch {
+        // Never break session from heartbeat
+      }
+    })
+  } catch {
+    // Heartbeat optional if clock unavailable
+  }
+}
+
 async function runFork($, reason, { force = false } = {}) {
   // Reserve synchronously BEFORE any await so overlapping probes cannot both run
   if (forkInFlight) return
   const gen = sessionGeneration
 
-  // Cards never expire on a timer. A full queue keeps probing; the oldest card
-  // is pushed into the Log archive (restorable) to make room.
+  // Cards never expire on a timer. A full queue keeps probing on explicit/step triggers;
+  // the oldest card is pushed into the Log archive (restorable) to make room.
   forkInFlight = true
   let now = 0
+  let abortTimer = null
   try {
     try {
       now = await $.clock.now()
@@ -377,10 +433,15 @@ async function runFork($, reason, { force = false } = {}) {
     if (gen !== sessionGeneration) return
 
     const minCooldown =
-      reason === 'turn-complete' ? TURN_COMPLETE_COOLDOWN_MS : MIN_FORK_COOLDOWN_MS
+      reason === 'refill'
+        ? REFILL_COOLDOWN_MS
+        : reason === 'turn-complete'
+          ? TURN_COMPLETE_COOLDOWN_MS
+          : MIN_FORK_COOLDOWN_MS
     if (!force && now - lastForkAt < minCooldown) return
 
     lastForkAt = now
+    lastForkStep = toolStepCount
     $.ui.invalidate('ui.render')
 
     const highTension = (prdState.alignedStreak ?? 0) >= 2
@@ -395,10 +456,33 @@ async function runFork($, reason, { force = false } = {}) {
       altitude: sampled.altitude,
       allowDecision,
       highTension,
+      pendingCount: pending.length,
       reason,
     })
 
-    const reply = await $.model.fork({ prompt })
+    // Guard against hung API calls jamming forkInFlight forever
+    const ac = new AbortController()
+    try {
+      abortTimer = $.clock.after(FORK_TIMEOUT_MS, () => {
+        try {
+          ac.abort()
+        } catch {
+          // Ignore abort errors
+        }
+      })
+    } catch {
+      abortTimer = null
+    }
+
+    const reply = await $.model.fork({ prompt }, { signal: ac.signal })
+    if (abortTimer) {
+      try {
+        abortTimer.cancel()
+      } catch {
+        // Ignore cancel errors
+      }
+      abortTimer = null
+    }
 
     // Discard completely if the session switched (/clear, /resume, /branch) while in flight
     if (gen !== sessionGeneration) return
@@ -501,6 +585,13 @@ async function runFork($, reason, { force = false } = {}) {
   } catch {
     // Never break the main session on fork errors
   } finally {
+    if (abortTimer) {
+      try {
+        abortTimer.cancel()
+      } catch {
+        // Ignore cancel errors
+      }
+    }
     if (gen === sessionGeneration) {
       forkInFlight = false
       $.ui.invalidate('ui.render')
@@ -608,6 +699,11 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     answerMs,
     hasNote: cleanNote.length > 0,
   })
+
+  // Keep flow alive when user answers down to <= 1 pending card during an active turn
+  if (turnActive && !userDismissedPane && pending.length <= 1) {
+    scheduleFork($, 'refill')
+  }
   return true
 }
 
@@ -793,6 +889,7 @@ export function register(on, options = {}) {
 
     await loadLedger($)
     await syncPaneOpenFromHost($)
+    startHeartbeat($)
     return next(e)
   })
 
@@ -807,6 +904,8 @@ export function register(on, options = {}) {
     if (e.agentId === undefined) {
       turnIndex += 1
       toolsThisTurn = 0
+      turnActive = true
+      await touchActivity($)
     }
     return next(e)
   })
@@ -824,19 +923,25 @@ export function register(on, options = {}) {
       return { result: formatted.text }
     }
 
-    // Ignore subagent tool calls so they never inflate counts or steal main-agent whispers
+    // Subagent tool calls don't inflate main counts or steal whispers,
+    // but DO keep lastActivityAt fresh so active-turn heartbeat keeps flowing while subagents run.
     if (e.agentId !== undefined) {
-      return next(e)
+      const subResult = await next(e)
+      await touchActivity($)
+      return subResult
     }
 
     // Capture per-call step synchronously BEFORE awaiting next(e)
     const step = ++toolStepCount
     toolsThisTurn += 1
+    turnActive = true
     recordEvent(summarizeToolEvent(e))
 
     const result = await next(e)
+    await touchActivity($)
 
-    if (step % TOOL_FORK_INTERVAL === 0) {
+    // Step-delta trigger (never misses a beat if an earlier step hit cooldown)
+    if (step - lastForkStep >= TOOL_FORK_INTERVAL) {
       scheduleFork($, 'tool-interval')
     }
 
@@ -856,12 +961,15 @@ export function register(on, options = {}) {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined && !e.isAborted) {
-      if (typeof e.answer === 'string' && e.answer.trim()) {
-        recordEvent('Assistant: ' + e.answer.replace(/\s+/g, ' ').slice(0, 72))
-      }
-      if (toolsThisTurn > 0 || (typeof e.answer === 'string' && e.answer.length > 160)) {
-        scheduleFork($, 'turn-complete')
+    if (e.agentId === undefined) {
+      turnActive = false
+      if (!e.isAborted) {
+        if (typeof e.answer === 'string' && e.answer.trim()) {
+          recordEvent('Assistant: ' + e.answer.replace(/\s+/g, ' ').slice(0, 72))
+        }
+        if (toolsThisTurn > 0 || (typeof e.answer === 'string' && e.answer.length > 160)) {
+          scheduleFork($, 'turn-complete')
+        }
       }
     }
     return next(e)

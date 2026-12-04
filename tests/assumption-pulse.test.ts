@@ -1098,3 +1098,53 @@ test('You choose / Don\'t care: delegates silently (no whisper) and is labelled 
   expect(buildWhisper([delegatedBelief])).toBeNull()
   expect(formatLedgerForAgent([delegatedBelief], { scope: 'all' }).text).toContain("Don't care (your call)")
 })
+
+test('continuous flow: active-turn heartbeat keeps cards flowing during long thinking/subagents, stops when idle, and refills on answer', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  let forkCalls = 0
+
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', () => {
+    forkCalls += 1
+    return {
+      value: {
+        isAnswered: true,
+        text: JSON.stringify({
+          cards: [
+            makeCardJson({
+              claim: `Heartbeat assumption ${forkCalls} keeps users engaged while waiting.`,
+              counterClaim: `Heartbeat assumption ${forkCalls} is unnecessary during long runs.`,
+              fingerprint: `hb topic ${forkCalls}`,
+              ifOther: `adjust cadence ${forkCalls} behavior`,
+            }),
+          ],
+        }),
+      },
+    }
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+
+  // Idle before turn.start -> heartbeat does NOT burn forks
+  await clock.advance(30_000)
+  expect(forkCalls).toBe(0)
+
+  // Start a turn where agent thinks / runs subagents without main-thread tool calls
+  await $.turn.start({ turnId: 't-long' })
+  await clock.advance(15_000)
+  expect(forkCalls).toBe(1)
+
+  // Answering the only pending card during an active turn triggers a refill after 8s cooldown
+  await clock.advance(9_000)
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  await ui.press({ key: 'pick-a' })
+  await ui.unmount()
+  await clock.settle()
+  expect(forkCalls).toBe(2)
+
+  // End the turn -> heartbeat stops probing when idle
+  await $.turn.complete({ turnId: 't-long', reason: 'answer', answer: 'done', durationMs: 25_000, isAborted: false })
+  const countAfterComplete = forkCalls
+  await clock.advance(60_000)
+  expect(forkCalls).toBe(countAfterComplete)
+})
