@@ -1,0 +1,4 @@
+{
+  "description": "Assumption Pulse hooks module",
+  "modules": ["./register.js"]
+}

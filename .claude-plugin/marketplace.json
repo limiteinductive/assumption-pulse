@@ -1,0 +1,11 @@
+{
+  "name": "assumption-pulse",
+  "owner": { "name": "limiteinductive" },
+  "plugins": [
+    {
+      "name": "assumption-pulse",
+      "source": "./",
+      "description": "Two-pole assumption cards in a side pane while Claude works, with passive divergence whispers."
+    }
+  ]
+}
