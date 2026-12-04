@@ -1,12 +1,14 @@
 import {
   buildForkPrompt,
   sampleCandidateLenses,
+  shouldAllowDecision,
 } from './ontology.js'
 import {
   MAX_QUEUE_SIZE,
   buildWhisper,
   enqueueCards,
   formatLedgerForAgent,
+  isBeliefCard,
   isDivergent,
   isDuplicateCard,
   parseForkResponse,
@@ -73,6 +75,8 @@ let cardSeq = 0
 let samplerState = {
   dimensionBag: [],
   lastDimension: null,
+  altitudeBag: [],
+  lastAltitude: null,
   lensCounts: {},
 }
 
@@ -80,6 +84,7 @@ let prdState = {
   lastAgentSlot: null,
   sameSlotStreak: 0,
   alignedStreak: 0,
+  beliefsSinceDecision: 0,
 }
 
 let stats = {
@@ -123,12 +128,15 @@ function resetSessionState() {
   samplerState = {
     dimensionBag: [],
     lastDimension: null,
+    altitudeBag: [],
+    lastAltitude: null,
     lensCounts: {},
   }
   prdState = {
     lastAgentSlot: null,
     sameSlotStreak: 0,
     alignedStreak: 0,
+    beliefsSinceDecision: 0,
   }
   stats = {
     forksRun: 0,
@@ -269,8 +277,8 @@ async function loadLedger($) {
     covered = Array.isArray(saved.covered)
       ? saved.covered.slice(-MAX_COVERED_HISTORY)
       : []
-    if (saved.samplerState) samplerState = saved.samplerState
-    if (saved.prdState) prdState = saved.prdState
+    if (saved.samplerState) samplerState = { ...samplerState, ...saved.samplerState }
+    if (saved.prdState) prdState = { ...prdState, ...saved.prdState }
     if (saved.stats) stats = { ...stats, ...saved.stats }
     if (typeof saved.cardSeq === 'number') cardSeq = saved.cardSeq
     if (typeof saved.turnIndex === 'number') turnIndex = saved.turnIndex
@@ -378,11 +386,14 @@ async function runFork($, reason, { force = false } = {}) {
     const highTension = (prdState.alignedStreak ?? 0) >= 2
     const sampled = sampleCandidateLenses(samplerState, { count: 3, highTension })
     const nextSamplerState = sampled.nextState
+    const allowDecision = shouldAllowDecision(prdState)
 
     const prompt = buildForkPrompt({
       recentEvents,
       coveredItems: covered,
       suggestedLenses: sampled.lenses,
+      altitude: sampled.altitude,
+      allowDecision,
       highTension,
       reason,
     })
@@ -405,7 +416,11 @@ async function runFork($, reason, { force = false } = {}) {
     }
 
     const rawText = reply && reply.isAnswered ? reply.text : ''
-    const parsed = parseForkResponse(rawText, { fallbackLens: sampled.lenses[0] })
+    const parsed = parseForkResponse(rawText, {
+      fallbackLens: sampled.lenses[0],
+      fallbackAltitude: sampled.altitude,
+      allowDecision,
+    })
 
     const existingForDedupe = [...covered, ...pending]
     const fresh = []
@@ -450,6 +465,8 @@ async function runFork($, reason, { force = false } = {}) {
           fingerprint: c.fingerprint,
           ifOther: c.ifOther,
           title: c.title,
+          claim: c.claim ?? null,
+          counterClaim: c.counterClaim ?? null,
         })),
       ].slice(-MAX_COVERED_HISTORY)
 
@@ -473,6 +490,8 @@ async function runFork($, reason, { force = false } = {}) {
       rawPreview: rawText.slice(0, 600),
       cards: fresh.map((c) => ({
         id: c.id,
+        kind: c.kind ?? 'decision',
+        altitude: c.altitude ?? null,
         title: c.title,
         lens: c.lens,
         dimension: c.dimension,
@@ -565,6 +584,7 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     diverged,
   }
   lastReveal = {
+    kind: card.kind ?? 'decision',
     choice,
     agentLeaning: card.agentLeaning,
     title: card.title,
@@ -651,8 +671,12 @@ async function handleRestore($, cardId) {
   if (idx === -1) return false
   const card = answered[idx]
   answered = [...answered.slice(0, idx), ...answered.slice(idx + 1)]
-  if (card.autoArchived) stats.cardsExpired = Math.max(0, stats.cardsExpired - 1)
-  else stats.cardsAnswered = Math.max(0, stats.cardsAnswered - 1)
+  if (card.autoArchived) {
+    stats.cardsExpired = Math.max(0, stats.cardsExpired - 1)
+  } else {
+    stats.cardsAnswered = Math.max(0, stats.cardsAnswered - 1)
+    stats.totalAnswerMs = Math.max(0, stats.totalAnswerMs - (card.answerMs ?? 0))
+  }
   if (lastUndo?.card?.id === cardId) lastUndo = null
   let now = 0
   try {
@@ -996,9 +1020,30 @@ export function register(on, options = {}) {
           .reverse()
           .filter((c, i, arr) => c.answer === 'skip' || arr.slice(0, i).filter((x) => x.answer !== 'skip').length < 12)
           .map((c) => {
-            const lean = c.agentLeaning === 'unknown' ? '?' : c.agentLeaning
-            const tag =
-              c.answer === 'depends'
+            const belief = isBeliefCard(c)
+            const lean = belief
+              ? c.agentLeaning === 'A'
+                ? 'Agree'
+                : c.agentLeaning === 'B'
+                  ? 'Disagree'
+                  : '?'
+              : c.agentLeaning === 'unknown'
+                ? '?'
+                : c.agentLeaning
+            const leanPrefix = belief ? 'agent assumed' : 'agent leaning'
+            const tag = belief
+              ? c.answer === 'A'
+                ? '✓'
+                : c.answer === 'B'
+                  ? '✗'
+                  : c.answer === 'depends'
+                    ? '~'
+                    : c.answer === 'unclear'
+                      ? '?'
+                      : c.answer === 'delegate'
+                        ? 'DC'
+                        : '—'
+              : c.answer === 'depends'
                 ? 'Dep'
                 : c.answer === 'unclear'
                   ? ' ? '
@@ -1008,6 +1053,7 @@ export function register(on, options = {}) {
                       ? '—'
                       : ` ${c.answer} `
             const noteStr = c.note ? ` · "${c.note}"` : ''
+            const altStr = c.altitude ? `${c.altitude} · ` : ''
             const titleRow =
               c.answer === 'skip'
                 ? Box({
@@ -1033,7 +1079,7 @@ export function register(on, options = {}) {
                 titleRow,
                 Text({
                   dimColor: true,
-                  children: [`  agent leaning: ${lean} · ${c.dimension}/${c.lens}${noteStr}`],
+                  children: [`  ${leanPrefix}: ${lean} · ${altStr}${c.dimension}/${c.lens}${noteStr}`],
                 }),
               ],
             })
@@ -1082,6 +1128,7 @@ export function register(on, options = {}) {
       const card = pending[cursor]
       viewedId = card.id
       const cardId = card.id
+      const belief = isBeliefCard(card)
       const ageTurns = turnIndex - (card.createdTurn ?? 0)
 
       const poleButton = (key, hotkey, choice, text) =>
@@ -1101,20 +1148,40 @@ export function register(on, options = {}) {
           ],
         })
 
+      const primaryControls = belief
+        ? Box({
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            columnGap: 2,
+            children: [
+              Button({
+                key: 'pick-a',
+                label: 'Agree',
+                hotkey: 'a',
+                onPress: async () => {
+                  await recordAnswer($, cardId, 'A')
+                },
+              }),
+              Button({
+                key: 'pick-b',
+                label: 'Disagree',
+                hotkey: 'b',
+                onPress: async () => {
+                  await recordAnswer($, cardId, 'B')
+                },
+              }),
+            ],
+          })
+        : Box({
+            flexDirection: 'column',
+            rowGap: 1,
+            children: [poleButton('pick-a', 'a', 'A', card.poleA), poleButton('pick-b', 'b', 'B', card.poleB)],
+          })
+
       const secondaryButtons = [
         Button({
-          key: 'pick-delegate',
-          label: 'You choose',
-          hotkey: 'y',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'delegate')
-          },
-        }),
-        Button({
           key: 'pick-depends',
-          label: 'Depends',
+          label: belief ? 'Mixed' : 'Depends',
           hotkey: 'd',
           plain: true,
           dimColor: true,
@@ -1130,6 +1197,16 @@ export function register(on, options = {}) {
           dimColor: true,
           onPress: async () => {
             await recordAnswer($, cardId, 'unclear')
+          },
+        }),
+        Button({
+          key: 'pick-delegate',
+          label: belief ? "Don't care" : 'You choose',
+          hotkey: 'y',
+          plain: true,
+          dimColor: true,
+          onPress: async () => {
+            await recordAnswer($, cardId, 'delegate')
           },
         }),
         Button({
@@ -1175,7 +1252,12 @@ export function register(on, options = {}) {
         }),
       )
 
-      const headerBits = [pending.length > 1 && `${cursor + 1} of ${pending.length}`, ageTurns >= 1 && 'earlier turn']
+      const headerBits = [
+        pending.length > 1 && `${cursor + 1} of ${pending.length}`,
+        card.altitude || null,
+        card.lens || null,
+        ageTurns >= 1 && 'earlier turn',
+      ]
         .filter(Boolean)
         .join(' · ')
 
@@ -1221,11 +1303,7 @@ export function register(on, options = {}) {
             ...(card.grounding ? [Text({ dimColor: true, children: [card.grounding] })] : []),
           ],
         }),
-        Box({
-          flexDirection: 'column',
-          rowGap: 1,
-          children: [poleButton('pick-a', 'a', 'A', card.poleA), poleButton('pick-b', 'b', 'B', card.poleB)],
-        }),
+        primaryControls,
         Box({
           flexDirection: 'row',
           flexWrap: 'wrap',
@@ -1274,16 +1352,30 @@ export function register(on, options = {}) {
 
     // Calm reveal line (never a score)
     if (lastReveal && activeTab === 'queue') {
+      const isBelief = lastReveal.kind === 'belief'
+      const choiceText = isBelief
+        ? lastReveal.choice === 'A'
+          ? 'Agreed'
+          : lastReveal.choice === 'B'
+            ? 'Disagreed'
+            : lastReveal.choice === 'depends'
+              ? 'Mixed'
+              : lastReveal.choice === 'unclear'
+                ? 'Unclear'
+                : lastReveal.choice === 'delegate'
+                  ? "Don't care"
+                  : 'Skipped'
+        : REVEAL_LABELS[lastReveal.choice] ?? lastReveal.choice
       const leanTxt =
         lastReveal.agentLeaning === 'unknown'
           ? ''
-          : ` · agent leaning: ${lastReveal.agentLeaning}`
+          : isBelief
+            ? ` · agent assumed: ${lastReveal.agentLeaning === 'A' ? 'Agree' : 'Disagree'}`
+            : ` · agent leaning: ${lastReveal.agentLeaning}`
       body.push(
         Text({
           dimColor: true,
-          children: [
-            `Last: ${REVEAL_LABELS[lastReveal.choice] ?? lastReveal.choice}${leanTxt} (${lastReveal.title})`,
-          ],
+          children: [`Last: ${choiceText}${leanTxt} (${lastReveal.title})`],
         }),
       )
     }

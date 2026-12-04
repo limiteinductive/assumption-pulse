@@ -1,7 +1,7 @@
-// Pure card parsing, correction-based deduplication, PRD slot balancing,
-// staleness expiry, Option D divergence whispers, and agent ledger formatting.
+// Pure card parsing, symmetric deduplication, PRD slot/polarity balancing,
+// Option D divergence whispers, and agent ledger formatting for `belief` and `decision` cards.
 
-import { LENSES, getLens } from './ontology.js'
+import { ALTITUDES, LENSES, getAltitude, getLens } from './ontology.js'
 
 export const MAX_QUEUE_SIZE = 4
 export const STALE_TURNS = 2
@@ -19,6 +19,12 @@ const GENERIC_BOILERPLATE_RE =
 // Require a concrete path, file extension, backticked symbol, or function call
 const CONCRETE_GROUNDING_RE =
   /([a-z0-9_-]+\/[a-z0-9_.-]+|\b[a-z0-9_-]+\.(?:ts|tsx|js|jsx|mjs|py|go|rs|json|md|sql|sh|yaml|yml|toml)\b|`[^`]+`|\b[a-zA-Z_]\w*\(\))/i
+
+// Surface micro-decision question patterns rejected for `belief` cards (allows declarative "How X works matters...")
+const SURFACE_QUESTION_START_RE = /^(should|would you|do we|do you|can we|which\b.*\bshould)\b/i
+
+// Trivial negation words used to catch lazy "claim + not" counterClaims
+const NEGATION_WORD_RE = /\b(not|never|no longer|isn't|aren't|doesn't|don't|won't|cannot|can't)\b/i
 
 function clamp(str, max) {
   if (typeof str !== 'string') return ''
@@ -47,11 +53,27 @@ export function jaccard(setA, setB) {
   return union === 0 ? 0 : intersection / union
 }
 
+function isTrivialNegationPair(a, b) {
+  const overlap = jaccard(tokenize(a), tokenize(b))
+  if (overlap < 0.78) return false
+  const aNeg = NEGATION_WORD_RE.test(a)
+  const bNeg = NEGATION_WORD_RE.test(b)
+  return aNeg !== bNeg
+}
+
+export function isBeliefCard(card) {
+  return card?.kind === 'belief'
+}
+
 /**
  * Defensively parse strict JSON from $.model.fork reply.
- * Validates lens ids strictly against the ontology (falling back to fallbackLens if invented).
+ * Supports primary `belief` cards (claim + positive rival counterClaim) and at most 1
+ * `decision` card per fork when `allowDecision` is true.
  */
-export function parseForkResponse(text, { fallbackLens = LENSES[0] } = {}) {
+export function parseForkResponse(
+  text,
+  { fallbackLens = LENSES[0], fallbackAltitude = ALTITUDES[0], allowDecision = true } = {},
+) {
   if (typeof text !== 'string' || !text.trim()) return []
   let raw = text.trim()
 
@@ -71,39 +93,92 @@ export function parseForkResponse(text, { fallbackLens = LENSES[0] } = {}) {
 
   const list = Array.isArray(parsed?.cards) ? parsed.cards : []
   const valid = []
+  let decisionCount = 0
 
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
-    const title = clamp(item.title, 64)
-    const poleA = clamp(item.poleA, 80)
-    const poleB = clamp(item.poleB, 80)
-    const grounding = clamp(item.grounding, 76)
+
+    const grounding = clamp(item.grounding, 84)
     const ifOther = clamp(item.ifOther, 96)
-    const fingerprint = clamp(item.fingerprint || title, 40)
-
-    if (!title || !poleA || !poleB || !grounding || !ifOther) continue
-    if (poleA.toLowerCase() === poleB.toLowerCase()) continue
-    if (GENERIC_BOILERPLATE_RE.test(title) && !CONCRETE_GROUNDING_RE.test(grounding)) continue
-
-    const leaning =
-      item.agentLeaning === 'A' || item.agentLeaning === 'B'
-        ? item.agentLeaning
-        : 'unknown'
+    if (!grounding || !ifOther) continue
 
     const knownLens = typeof item.lens === 'string' ? getLens(item.lens) : null
     const resolvedLens = knownLens ?? fallbackLens
+    const knownAlt = typeof item.altitude === 'string' ? getAltitude(item.altitude) : null
+    const resolvedAltitude = (knownAlt ?? fallbackAltitude).id
 
-    valid.push({
-      title,
-      poleA,
-      poleB,
-      agentLeaning: leaning,
-      lens: resolvedLens.id,
-      dimension: resolvedLens.dimension,
-      fingerprint,
-      grounding,
-      ifOther,
-    })
+    const inferredKind =
+      item.kind === 'belief' || (item.kind !== 'decision' && typeof item.claim === 'string')
+        ? 'belief'
+        : 'decision'
+
+    if (inferredKind === 'belief') {
+      const claim = clamp(item.claim, 112)
+      const counterClaim = clamp(item.counterClaim, 112)
+      const fingerprint = clamp(item.fingerprint || claim, 40)
+      if (!claim || !counterClaim) continue
+      if (claim.toLowerCase() === counterClaim.toLowerCase()) continue
+      if (claim.endsWith('?') || SURFACE_QUESTION_START_RE.test(claim)) continue
+      if (counterClaim.endsWith('?') || SURFACE_QUESTION_START_RE.test(counterClaim)) continue
+      if (isTrivialNegationPair(claim, counterClaim)) continue
+      if (GENERIC_BOILERPLATE_RE.test(claim) && !CONCRETE_GROUNDING_RE.test(grounding)) continue
+
+      // Strict agentBets validation: only literal 'claim' or 'counterClaim' establishes a bet
+      const agentLeaning =
+        item.agentBets === 'claim'
+          ? 'A'
+          : item.agentBets === 'counterClaim'
+            ? 'B'
+            : 'unknown'
+
+      valid.push({
+        kind: 'belief',
+        title: claim,
+        claim,
+        counterClaim,
+        oppositeClaim: counterClaim,
+        showingCounter: false,
+        poleA: 'Agree',
+        poleB: 'Disagree',
+        agentLeaning,
+        altitude: resolvedAltitude,
+        lens: resolvedLens.id,
+        dimension: resolvedLens.dimension,
+        fingerprint,
+        grounding,
+        ifOther,
+      })
+    } else {
+      // At most 1 decision card per fork even when decisions are enabled
+      if (!allowDecision || decisionCount >= 1) continue
+      const title = clamp(item.title, 64)
+      const poleA = clamp(item.poleA, 80)
+      const poleB = clamp(item.poleB, 80)
+      const fingerprint = clamp(item.fingerprint || title, 40)
+      if (!title || !poleA || !poleB) continue
+      if (poleA.toLowerCase() === poleB.toLowerCase()) continue
+      if (GENERIC_BOILERPLATE_RE.test(title) && !CONCRETE_GROUNDING_RE.test(grounding)) continue
+
+      const leaning =
+        item.agentLeaning === 'A' || item.agentLeaning === 'B'
+          ? item.agentLeaning
+          : 'unknown'
+
+      decisionCount += 1
+      valid.push({
+        kind: 'decision',
+        title,
+        poleA,
+        poleB,
+        agentLeaning: leaning,
+        altitude: resolvedAltitude,
+        lens: resolvedLens.id,
+        dimension: resolvedLens.dimension,
+        fingerprint,
+        grounding,
+        ifOther,
+      })
+    }
 
     if (valid.length >= 2) break
   }
@@ -111,33 +186,52 @@ export function parseForkResponse(text, { fallbackLens = LENSES[0] } = {}) {
   return valid
 }
 
+function cardClaimTexts(card) {
+  const texts = []
+  if (typeof card.title === 'string' && card.title) texts.push(card.title)
+  if (typeof card.claim === 'string' && card.claim) texts.push(card.claim)
+  if (typeof card.counterClaim === 'string' && card.counterClaim) texts.push(card.counterClaim)
+  if (typeof card.oppositeClaim === 'string' && card.oppositeClaim) texts.push(card.oppositeClaim)
+  return texts
+}
+
 /**
- * Deduplicate by implied correction (ifOther), fingerprint, and title overlap.
+ * Symmetric deduplication by implied correction (ifOther), fingerprint, and
+ * BOTH claim & counterClaim text (independent of which side was displayed).
  */
 export function isDuplicateCard(candidate, existingCards) {
   const candIfOther = tokenize(candidate.ifOther)
   const candFp = tokenize(candidate.fingerprint)
-  const candTitle = tokenize(candidate.title)
+  const candClaimSets = cardClaimTexts(candidate).map((t) => tokenize(t))
 
   for (const prev of existingCards) {
     if (jaccard(candIfOther, tokenize(prev.ifOther)) >= 0.5) return true
     if (jaccard(candFp, tokenize(prev.fingerprint)) >= 0.55) return true
-    if (jaccard(candTitle, tokenize(prev.title)) >= 0.55) return true
+    const prevClaimSets = cardClaimTexts(prev).map((t) => tokenize(t))
+    for (const cSet of candClaimSets) {
+      for (const pSet of prevClaimSets) {
+        if (jaccard(cSet, pSet) >= 0.55) return true
+      }
+    }
   }
   return false
 }
 
 /**
- * Pseudo-Random Distribution (video-game fake RNG) slot balancer.
- * Ensures the agent's leaning alternates naturally across displayed slots A and B
- * instead of camping in slot A (which causes user autopilot).
+ * Pseudo-Random Distribution (video-game fake RNG) slot/polarity balancer.
+ * - For `belief` cards: flips between displaying `claim` and `counterClaim` so
+ *   aligning with the agent alternates between Agree ('A') and Disagree ('B')
+ *   without clumsy "NOT" negations.
+ * - For `decision` cards: swaps `poleA` / `poleB` so agentLeaning alternates cleanly.
+ * Never lets the agent's leaning camp in the same button slot 3x in a row.
  */
 export function placeCardSlots(candidate, prdState, rng = Math.random) {
   const lastSlot = prdState.lastAgentSlot ?? null
   const streak = prdState.sameSlotStreak ?? 0
+  const beliefsSinceDecision = prdState.beliefsSinceDecision ?? 0
 
   let targetSlot = candidate.agentLeaning
-  let shouldSwap = false
+  let shouldFlip = false
 
   if (candidate.agentLeaning === 'A' || candidate.agentLeaning === 'B') {
     if (lastSlot === null) {
@@ -147,24 +241,48 @@ export function placeCardSlots(candidate, prdState, rng = Math.random) {
       const opposite = lastSlot === 'A' ? 'B' : 'A'
       targetSlot = rng() < flipProb ? opposite : lastSlot
     }
-    shouldSwap = targetSlot !== candidate.agentLeaning
+    shouldFlip = targetSlot !== candidate.agentLeaning
   } else {
-    shouldSwap = rng() < 0.5
+    shouldFlip = rng() < 0.5
   }
 
-  const placed = shouldSwap
-    ? {
-        ...candidate,
-        poleA: candidate.poleB,
-        poleB: candidate.poleA,
-        agentLeaning:
-          candidate.agentLeaning === 'A'
-            ? 'B'
-            : candidate.agentLeaning === 'B'
-              ? 'A'
-              : 'unknown',
-      }
-    : { ...candidate }
+  let placed
+  if (isBeliefCard(candidate)) {
+    const showingCounter = shouldFlip && Boolean(candidate.counterClaim)
+    const shownText = showingCounter ? candidate.counterClaim : candidate.claim
+    const otherText = showingCounter ? candidate.claim : candidate.counterClaim
+    const flippedLeaning =
+      candidate.agentLeaning === 'A'
+        ? showingCounter
+          ? 'B'
+          : 'A'
+        : candidate.agentLeaning === 'B'
+          ? showingCounter
+            ? 'A'
+            : 'B'
+          : 'unknown'
+    placed = {
+      ...candidate,
+      title: shownText,
+      oppositeClaim: otherText,
+      showingCounter,
+      agentLeaning: flippedLeaning,
+    }
+  } else {
+    placed = shouldFlip
+      ? {
+          ...candidate,
+          poleA: candidate.poleB,
+          poleB: candidate.poleA,
+          agentLeaning:
+            candidate.agentLeaning === 'A'
+              ? 'B'
+              : candidate.agentLeaning === 'B'
+                ? 'A'
+                : 'unknown',
+        }
+      : { ...candidate }
+  }
 
   let nextLastSlot = lastSlot
   let nextStreak = streak
@@ -177,12 +295,15 @@ export function placeCardSlots(candidate, prdState, rng = Math.random) {
     }
   }
 
+  const nextBeliefsSinceDecision = isBeliefCard(placed) ? beliefsSinceDecision + 1 : 0
+
   return {
     card: placed,
     nextPrdState: {
       ...prdState,
       lastAgentSlot: nextLastSlot,
       sameSlotStreak: nextStreak,
+      beliefsSinceDecision: nextBeliefsSinceDecision,
     },
   }
 }
@@ -206,7 +327,7 @@ export function pruneStaleCards(pending, { currentTurn, currentStep }) {
 }
 
 /**
- * Enqueue new cards while respecting MAX_QUEUE_SIZE (silently dropping oldest).
+ * Enqueue new cards while respecting MAX_QUEUE_SIZE (oldest returned in `dropped`).
  */
 export function enqueueCards(pending, incoming, maxSize = MAX_QUEUE_SIZE) {
   const combined = [...pending, ...incoming]
@@ -228,6 +349,12 @@ export function isDivergent(card) {
   return false
 }
 
+export function isAlignedAnswer(card) {
+  if (!card || (card.answer !== 'A' && card.answer !== 'B')) return false
+  if (card.agentLeaning === 'unknown') return false
+  return card.answer === card.agentLeaning
+}
+
 export function isNotableReaction(card) {
   if (!card || !card.answer) return false
   if (isDivergent(card)) return true
@@ -236,7 +363,34 @@ export function isNotableReaction(card) {
   return false
 }
 
+/**
+ * Normalize a belief card back into (agentAssumedText, rivalText) so Claude never has
+ * to untangle double negatives when a counterClaim was displayed.
+ */
+function beliefSides(card) {
+  const shown = card.title
+  const other = card.oppositeClaim || (card.showingCounter ? card.claim : card.counterClaim) || ''
+  if (card.agentLeaning === 'A') {
+    return { agentAssumed: shown, rival: other, userFavors: card.answer === 'A' ? shown : card.answer === 'B' ? other : null }
+  }
+  if (card.agentLeaning === 'B') {
+    return { agentAssumed: other, rival: shown, userFavors: card.answer === 'A' ? shown : card.answer === 'B' ? other : null }
+  }
+  return { agentAssumed: null, rival: null, userFavors: card.answer === 'A' ? shown : card.answer === 'B' ? other : null }
+}
+
 export function choiceLabel(card) {
+  if (isBeliefCard(card)) {
+    if (card.answer === 'A') return 'Agreed'
+    if (card.answer === 'B') return 'Disagreed'
+    if (card.answer === 'depends') return 'Mixed feelings'
+    if (card.answer === 'unclear') return "Don't understand (?)"
+    if (card.answer === 'delegate') return "Don't care (your call)"
+    if (card.answer === 'skip' && card.autoArchived) return 'Not answered (pushed out of a full queue)'
+    if (card.answer === 'skip') return 'Skipped'
+    return String(card.answer ?? '')
+  }
+
   if (card.answer === 'A') return `A (${card.poleA})`
   if (card.answer === 'B') return `B (${card.poleB})`
   if (card.answer === 'depends') return 'Depends / mixed'
@@ -249,7 +403,7 @@ export function choiceLabel(card) {
 
 /**
  * Option D: Single calm, non-imperative whisper for unconsumed notable reactions.
- * Returns null if there are no notable unconsumed reactions (pure agreements stay quiet).
+ * For belief cards, always normalized around the agent's actual assumption (no double negatives).
  */
 export function buildWhisper(answeredCards) {
   const notable = answeredCards.filter((c) => !c.whisperConsumed && isNotableReaction(c))
@@ -258,6 +412,32 @@ export function buildWhisper(answeredCards) {
   if (notable.length === 1) {
     const c = notable[0]
     const noteSuffix = c.note ? ` [note: "${clamp(c.note, 48)}"]` : ''
+    if (isBeliefCard(c)) {
+      if (isDivergent(c)) {
+        const { agentAssumed, rival } = beliefSides(c)
+        if (agentAssumed && rival) {
+          return {
+            ids: [c.id],
+            text: `[Side pane: user REJECTED your assumption "${agentAssumed}" (favors: "${rival}")${noteSuffix}. Optional: call check_assumptions for details.]`,
+          }
+        }
+        return {
+          ids: [c.id],
+          text: `[Side pane: user diverged on assumption "${c.title}"${noteSuffix}. Optional: call check_assumptions for details.]`,
+        }
+      }
+      const tag =
+        c.answer === 'depends'
+          ? 'Mixed feelings'
+          : c.answer === 'unclear'
+            ? "Don't understand"
+            : choiceLabel(c)
+      return {
+        ids: [c.id],
+        text: `[Side pane: user marked "${c.title}" as "${tag}"${noteSuffix}. Optional: call check_assumptions for details.]`,
+      }
+    }
+
     if (isDivergent(c)) {
       return {
         ids: [c.id],
@@ -288,7 +468,7 @@ export function buildWhisper(answeredCards) {
   }
   const parts = []
   if (diverged) parts.push(`${diverged} diverged`)
-  if (depends) parts.push(`${depends} depends`)
+  if (depends) parts.push(`${depends} mixed`)
   if (unclear) parts.push(`${unclear} unclear`)
   if (noted) parts.push(`${noted} noted`)
 
@@ -300,9 +480,7 @@ export function buildWhisper(answeredCards) {
 
 /**
  * Format ledger for the passive pull tool `check_assumptions`.
- * - notable (default): only divergences, depends, unclear, or noted cards (newest first)
- * - recent: newest N cards regardless of alignment
- * - all: notable cards prioritized first, then agreements, up to limit
+ * Accurately distinguishes aligned answers from skipped/archived/delegated cards.
  */
 export function formatLedgerForAgent(answeredCards, { scope = 'notable', limit = 10 } = {}) {
   if (!Array.isArray(answeredCards) || answeredCards.length === 0) {
@@ -318,16 +496,24 @@ export function formatLedgerForAgent(answeredCards, { scope = 'notable', limit =
     ordered = newestFirst
   } else if (scope === 'all') {
     const notable = newestFirst.filter((c) => isNotableReaction(c))
-    const agreed = newestFirst.filter((c) => !isNotableReaction(c))
-    ordered = [...notable, ...agreed]
+    const rest = newestFirst.filter((c) => !isNotableReaction(c))
+    ordered = [...notable, ...rest]
   } else {
     ordered = newestFirst.filter((c) => isNotableReaction(c))
   }
 
   const slice = ordered.slice(0, Math.max(1, Math.min(25, Number(limit) || 10)))
   if (slice.length === 0) {
+    const alignedCount = answeredCards.filter((c) => isAlignedAnswer(c)).length
+    const delegatedCount = answeredCards.filter((c) => c.answer === 'delegate').length
+    const skippedCount = answeredCards.filter((c) => c.answer === 'skip').length
+    const summaryBits = []
+    if (alignedCount) summaryBits.push(`${alignedCount} aligned`)
+    if (delegatedCount) summaryBits.push(`${delegatedCount} delegated/don't care`)
+    if (skippedCount) summaryBits.push(`${skippedCount} skipped/archived`)
+    const suffix = summaryBits.length > 0 ? ` (${summaryBits.join(', ')})` : ''
     return {
-      text: `No notable/divergent reactions (${answeredCards.length} silent agreement(s) logged).`,
+      text: `No notable/divergent reactions${suffix}.`,
       returnedIds: [],
     }
   }
@@ -336,20 +522,36 @@ export function formatLedgerForAgent(answeredCards, { scope = 'notable', limit =
     `Passive side-pane assumption reactions (${slice.length} shown of ${answeredCards.length} total; FYI only, use if relevant to your work):`,
   ]
   for (const c of slice) {
-    const rel =
-      c.agentLeaning === 'unknown'
-        ? 'agent leaning: unknown'
-        : c.answer === c.agentLeaning
-          ? `aligned (agent leaned ${c.agentLeaning})`
-          : c.answer === 'A' || c.answer === 'B'
-            ? `DIVERGED (agent leaned ${c.agentLeaning})`
-            : `agent leaned ${c.agentLeaning}`
-    const other =
-      c.answer === 'A' ? c.poleB : c.answer === 'B' ? c.poleA : `${c.poleA} | ${c.poleB}`
+    const altTag = c.altitude ? `${c.altitude}:` : ''
     const noteLine = c.note ? ` | note: "${c.note}"` : ''
-    lines.push(
-      `- [${c.dimension}/${c.lens}] ${c.title}\n  user: ${choiceLabel(c)} (${rel}) | other: ${other} | ref: ${c.grounding}${noteLine}`,
-    )
+
+    if (isBeliefCard(c)) {
+      const { agentAssumed, rival } = beliefSides(c)
+      if (isDivergent(c) && agentAssumed && rival) {
+        lines.push(
+          `- [${altTag}${c.dimension}/${c.lens}] DIVERGED\n  your assumption: "${agentAssumed}" | user favors: "${rival}" | ref: ${c.grounding}${noteLine}`,
+        )
+      } else {
+        const agentNote = agentAssumed ? `your assumption: "${agentAssumed}"` : 'agent bet: unknown'
+        lines.push(
+          `- [${altTag}${c.dimension}/${c.lens}] "${c.title}"\n  user: ${choiceLabel(c)} (${agentNote}) | ref: ${c.grounding}${noteLine}`,
+        )
+      }
+    } else {
+      const rel =
+        c.agentLeaning === 'unknown'
+          ? 'agent leaning: unknown'
+          : c.answer === c.agentLeaning
+            ? `aligned (agent leaned ${c.agentLeaning})`
+            : c.answer === 'A' || c.answer === 'B'
+              ? `DIVERGED (agent leaned ${c.agentLeaning})`
+              : `agent leaned ${c.agentLeaning}`
+      const other =
+        c.answer === 'A' ? c.poleB : c.answer === 'B' ? c.poleA : `${c.poleA} | ${c.poleB}`
+      lines.push(
+        `- [${altTag}${c.dimension}/${c.lens}] ${c.title}\n  user: ${choiceLabel(c)} (${rel}) | other: ${other} | ref: ${c.grounding}${noteLine}`,
+      )
+    }
   }
   return {
     text: lines.join('\n'),

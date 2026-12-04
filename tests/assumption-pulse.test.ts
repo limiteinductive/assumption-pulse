@@ -1,10 +1,18 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { DIMENSIONS, LENSES, buildForkPrompt, sampleCandidateLenses } from '../hooks/ontology.js'
+import {
+  ALTITUDES,
+  DIMENSIONS,
+  LENSES,
+  buildForkPrompt,
+  sampleCandidateLenses,
+  shouldAllowDecision,
+} from '../hooks/ontology.js'
 import {
   MAX_QUEUE_SIZE,
   buildWhisper,
   enqueueCards,
   formatLedgerForAgent,
+  isBeliefCard,
   isDuplicateCard,
   parseForkResponse,
   placeCardSlots,
@@ -82,12 +90,37 @@ function setupBaseStubs(
   return { clock, store, openCalls }
 }
 
-function makeCardJson(overrides: Record<string, any> = {}) {
+function makeDecisionJson(overrides: Record<string, any> = {}) {
   return {
+    kind: 'decision',
     title: 'Session storage durability',
     poleA: 'Quick JSON file for now, revisit if multi-user',
     poleB: 'SQLite schema with migrations from day one',
     agentLeaning: 'A',
+    altitude: 'frame',
+    lens: 'durability-intent',
+    dimension: 'horizon',
+    fingerprint: 'session storage durability',
+    grounding: 'Edit src/store.ts',
+    ifOther: 'introduce SQLite migrations in src/store.ts',
+    ...overrides,
+  }
+}
+
+function makeCardJson(overrides: Record<string, any> = {}) {
+  const claim =
+    overrides.claim ??
+    overrides.title ??
+    'Session storage stays single-user JSON until a second team adopts it.'
+  const counterClaim =
+    overrides.counterClaim ??
+    'Session storage needs SQLite migrations from day one for durability.'
+  return {
+    kind: 'belief',
+    claim,
+    counterClaim,
+    agentBets: 'claim',
+    altitude: 'frame',
     lens: 'durability-intent',
     dimension: 'horizon',
     fingerprint: 'session storage durability',
@@ -111,9 +144,17 @@ test('ontology has 8 unique dimensions and 40 unique lenses', () => {
   }
 })
 
-test('8-bag sampler never repeats consecutive dimensions across 50 bag refills', () => {
-  let state: any = { dimensionBag: [], lastDimension: null, lensCounts: {} }
+test('8-bag dimension & 3-bag altitude samplers never repeat consecutively across 50 refills', () => {
+  let state: any = {
+    dimensionBag: [],
+    lastDimension: null,
+    altitudeBag: [],
+    lastAltitude: null,
+    lensCounts: {},
+  }
   let prevDim: string | null = null
+  let prevAlt: string | null = null
+  const seenAlts = new Set<string>()
 
   let seed = 42
   const rng = () => {
@@ -129,14 +170,165 @@ test('8-bag sampler never repeats consecutive dimensions across 50 bag refills',
     if (prevDim !== null) {
       expect(batchDims[0]).not.toBe(prevDim)
     }
+    if (prevAlt !== null) {
+      expect(res.altitude.id).not.toBe(prevAlt)
+    }
+    seenAlts.add(res.altitude.id)
     if (batch % 2 === 1) {
       for (const l of res.lenses) {
         expect(l.tension).toBe('high')
       }
     }
     prevDim = batchDims[batchDims.length - 1]
+    prevAlt = res.altitude.id
     state = res.nextState
   }
+  expect(seenAlts.size).toBe(ALTITUDES.length)
+})
+
+test('parseForkResponse enforces belief declarative claims, rejects surface questions and blocked decisions', () => {
+  const raw = JSON.stringify({
+    cards: [
+      {
+        kind: 'belief',
+        claim: 'Should Restore jump to the Queue tab?',
+        counterClaim: 'Stay on Log tab after Restore.',
+        agentBets: 'claim',
+        lens: 'taste-ergonomics',
+        grounding: 'handleRestore in register.js',
+        ifOther: 'keep Log tab active',
+      },
+      {
+        kind: 'decision',
+        title: 'Tab jump after Restore',
+        poleA: 'Jump to Queue',
+        poleB: 'Stay in Log',
+        agentLeaning: 'A',
+        lens: 'taste-ergonomics',
+        grounding: 'handleRestore in register.js',
+        ifOther: 'stay in Log tab',
+      },
+      {
+        kind: 'belief',
+        claim: 'Restoring a skipped card is a rare one-off action, not batch triage.',
+        counterClaim: 'Users will routinely batch-restore several archived cards in one sitting.',
+        agentBets: 'claim',
+        altitude: 'behavior',
+        lens: 'human-mental-model',
+        grounding: 'handleRestore switches activeTab to queue',
+        ifOther: 'stay on Log tab with a toast so batch restore works smoothly',
+      },
+    ],
+  })
+
+  const beliefsOnly = parseForkResponse(raw, { allowDecision: false })
+  expect(beliefsOnly).toHaveLength(1)
+  expect(isBeliefCard(beliefsOnly[0])).toBe(true)
+  expect(beliefsOnly[0].altitude).toBe('behavior')
+  expect(beliefsOnly[0].title).toContain('rare one-off action')
+
+  const withDecision = parseForkResponse(raw, { allowDecision: true })
+  expect(withDecision).toHaveLength(2)
+  expect(withDecision[0].kind).toBe('decision')
+  expect(withDecision[1].kind).toBe('belief')
+
+  // Reject trivial "not" negation copy, cap decisions at 1 per fork, strict agentBets
+  const edgeRaw = JSON.stringify({
+    cards: [
+      {
+        kind: 'belief',
+        claim: 'Analysts run the export weekly for reporting.',
+        counterClaim: 'Analysts do not run the export weekly for reporting.',
+        agentBets: 'claim',
+        lens: 'human-mental-model',
+        grounding: 'scripts/export.ts',
+        ifOther: 'optimize export runtime',
+      },
+      {
+        kind: 'belief',
+        claim: 'How users triage cards matters more than visual polish.',
+        counterClaim: 'Visual polish matters more than triage speed here.',
+        agentBets: 'typo-value',
+        lens: 'priority-weights',
+        grounding: 'hooks/register.js',
+        ifOther: 'prioritize layout polish',
+      },
+    ],
+  })
+  const edgeParsed = parseForkResponse(edgeRaw, { allowDecision: true })
+  expect(edgeParsed).toHaveLength(1)
+  expect(edgeParsed[0].title).toContain('How users triage')
+  expect(edgeParsed[0].agentLeaning).toBe('unknown')
+
+  const twoDecisions = JSON.stringify({
+    cards: [
+      makeDecisionJson({ title: 'Decision One', fingerprint: 'dec one', ifOther: 'do one' }),
+      makeDecisionJson({ title: 'Decision Two', fingerprint: 'dec two', ifOther: 'do two' }),
+    ],
+  })
+  expect(parseForkResponse(twoDecisions, { allowDecision: true })).toHaveLength(1)
+
+  // Symmetric dedupe catches repeated belief even when counterClaim was displayed
+  const coveredFlipped = [
+    {
+      fingerprint: 'batch restore',
+      ifOther: 'unrelated rewrite',
+      title: 'Users will routinely batch-restore several archived cards in one sitting.',
+      claim: 'Restoring a skipped card is a rare one-off action, not batch triage.',
+      counterClaim: 'Users will routinely batch-restore several archived cards in one sitting.',
+    },
+  ]
+  expect(
+    isDuplicateCard(
+      {
+        title: 'Restoring a skipped card is a rare one-off action, not batch triage.',
+        claim: 'Restoring a skipped card is a rare one-off action, not batch triage.',
+        counterClaim: 'Something phrased differently.',
+        fingerprint: 'completely new fp',
+        ifOther: 'completely different consequence',
+      },
+      coveredFlipped,
+    ),
+  ).toBe(true)
+})
+
+test('PRD polarity balancing flips belief claim vs counterClaim cleanly without camping 3x', () => {
+  let prd: any = { lastAgentSlot: null, sameSlotStreak: 0, alignedStreak: 0, beliefsSinceDecision: 0 }
+  const slots: string[] = []
+  const stubbornRng = () => 0.99
+
+  for (let i = 0; i < 8; i += 1) {
+    const res = placeCardSlots(
+      {
+        kind: 'belief',
+        title: `Positive claim ${i}`,
+        claim: `Positive claim ${i}`,
+        counterClaim: `Positive rival claim ${i}`,
+        oppositeClaim: `Positive rival claim ${i}`,
+        poleA: 'Agree',
+        poleB: 'Disagree',
+        agentLeaning: 'A',
+      },
+      prd,
+      stubbornRng,
+    )
+    slots.push(res.card.agentLeaning)
+    if (res.card.agentLeaning === 'B') {
+      expect(res.card.title).toBe(`Positive rival claim ${i}`)
+      expect(res.card.oppositeClaim).toBe(`Positive claim ${i}`)
+    } else {
+      expect(res.card.title).toBe(`Positive claim ${i}`)
+      expect(res.card.oppositeClaim).toBe(`Positive rival claim ${i}`)
+    }
+    prd = res.nextPrdState
+  }
+
+  for (let i = 2; i < slots.length; i += 1) {
+    expect(slots[i] === slots[i - 1] && slots[i - 1] === slots[i - 2]).toBe(false)
+  }
+  expect(prd.beliefsSinceDecision).toBe(8)
+  expect(shouldAllowDecision({ beliefsSinceDecision: 2 }, () => 0)).toBe(false)
+  expect(shouldAllowDecision({ beliefsSinceDecision: 5 }, () => 0.5)).toBe(true)
 })
 
 test('parseForkResponse drops boilerplate with trailing-period prose, rejects invented lenses, and dedupes by ifOther', () => {
@@ -227,16 +419,52 @@ test('queue cap, staleness expiry, rotateJsonl newline boundary, and ledger scop
     expect(() => JSON.parse(line)).not.toThrow()
   }
 
-  // Ledger scopes: notable vs recent vs all
-  const agreed = { ...makeCardJson(), id: 'c-1', answer: 'A', note: '', whisperConsumed: false }
-  const diverged = { ...makeCardJson({ title: 'Second' }), id: 'c-2', answer: 'B', note: '', whisperConsumed: false }
-  const agreedNewest = { ...makeCardJson({ title: 'Third' }), id: 'c-3', answer: 'A', note: '', whisperConsumed: false }
+  // Ledger scopes: notable vs recent vs all (with decision cards)
+  const agreed = { ...makeDecisionJson(), id: 'c-1', answer: 'A', note: '', whisperConsumed: false }
+  const diverged = { ...makeDecisionJson({ title: 'Second' }), id: 'c-2', answer: 'B', note: '', whisperConsumed: false }
+  const agreedNewest = { ...makeDecisionJson({ title: 'Third' }), id: 'c-3', answer: 'A', note: '', whisperConsumed: false }
   const all = [agreed, diverged, agreedNewest]
 
   expect(buildWhisper([agreed])).toBeNull()
   expect(formatLedgerForAgent(all, { scope: 'notable' }).returnedIds).toEqual(['c-2'])
   expect(formatLedgerForAgent(all, { scope: 'recent', limit: 2 }).returnedIds).toEqual(['c-3', 'c-2'])
   expect(formatLedgerForAgent(all, { scope: 'all', limit: 2 }).returnedIds).toEqual(['c-2', 'c-3'])
+
+  // Belief card divergence whisper phrasing (normalized around agent's actual assumption, no double negative)
+  const beliefDiverged = {
+    kind: 'belief',
+    id: 'b-1',
+    title: 'Users will batch-restore archived cards in one sitting.',
+    claim: 'Restoring a skipped card is a rare one-off action.',
+    counterClaim: 'Users will batch-restore archived cards in one sitting.',
+    oppositeClaim: 'Restoring a skipped card is a rare one-off action.',
+    showingCounter: true,
+    agentLeaning: 'B',
+    answer: 'A',
+    note: '',
+    altitude: 'behavior',
+    lens: 'human-mental-model',
+    dimension: 'people',
+    grounding: 'handleRestore in register.js',
+    whisperConsumed: false,
+  }
+  const bw = buildWhisper([beliefDiverged])
+  expect(bw).not.toBeNull()
+  expect(bw!.text).toContain('REJECTED your assumption "Restoring a skipped card is a rare one-off action."')
+  expect(bw!.text).toContain('favors: "Users will batch-restore archived cards in one sitting."')
+  const ledgerText = formatLedgerForAgent([beliefDiverged], { scope: 'notable' }).text
+  expect(ledgerText).toContain('DIVERGED')
+  expect(ledgerText).toContain('your assumption: "Restoring a skipped card is a rare one-off action."')
+
+  // Skipped/archived cards must NEVER be reported as "silent agreements"
+  const skippedOnly = [
+    { ...makeDecisionJson(), id: 's-1', answer: 'skip', autoArchived: true, note: '', whisperConsumed: true },
+    { ...makeDecisionJson(), id: 's-2', answer: 'delegate', note: '', whisperConsumed: false },
+  ]
+  const skippedSummary = formatLedgerForAgent(skippedOnly, { scope: 'notable' }).text
+  expect(skippedSummary).not.toContain('agreement')
+  expect(skippedSummary).toContain('skipped/archived')
+  expect(skippedSummary).toContain('delegated')
 })
 
 test('buildForkPrompt includes durability triad, compact catalog, and fast-answer instruction', () => {
@@ -248,10 +476,20 @@ test('buildForkPrompt includes durability triad, compact catalog, and fast-answe
     reason: 'tool-interval',
   })
   expect(prompt).toContain('minimal deliberation')
+  expect(prompt).toContain('EXCAVATE ONE LEVEL DEEPER')
+  expect(prompt).toContain('USER-JUDGEABLE ONLY')
+  expect(prompt).toContain('MUTUALLY EXCLUSIVE & EXHAUSTIVE')
   expect(prompt).toContain('Valid lens ids by dimension:')
   expect(prompt).toContain('pragmatic shortcut')
-  expect(prompt).toContain('[jwt statelessness] -> if flipped: switch to server sessions')
+  expect(prompt).toContain('[jwt statelessness] (if wrong: switch to server sessions)')
   expect(prompt).toContain('Tension boost')
+
+  // Decision-enabled prompt also wraps in {"cards":[...]} envelope
+  const withDecPrompt = buildForkPrompt({
+    suggestedLenses: [{ id: 'durability-intent', dimension: 'horizon', probe: 'What lifespan tier?' }],
+    allowDecision: true,
+  })
+  expect(withDecPrompt).toContain('{"cards":[')
 })
 
 // --- Full Mod integration & regression tests ---
@@ -295,10 +533,11 @@ test('end-to-end: subagents ignored, Option D whisper consumed once, check_assum
   expect(forkCalls).toBe(1)
 
   const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
-  expect(await ui.find({ type: 'Text', text: /Session storage durability/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Session storage/ })).toBeDefined()
+  expect(await ui.find({ key: 'pick-a' })).toBeDefined()
   await ui.press({ key: 'pick-depends' })
   await clock.advance(400)
-  expect(await ui.find({ type: 'Text', text: /Last: depends · agent leaning:/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Last: Mixed · agent assumed:/ })).toBeDefined()
   await ui.unmount()
 
   // Subagent tool call must NOT consume the main agent's whisper
@@ -310,7 +549,7 @@ test('end-to-end: subagents ignored, Option D whisper consumed once, check_assum
     tool: 'mcp__assumption-pulse__check_assumptions',
     scope: 'notable',
   })
-  expect(pullRes.result).toContain('Session storage durability')
+  expect(pullRes.result).toContain('Session storage')
 
   // Therefore the next main-agent tool call does NOT re-whisper what Claude just read
   const afterPullRes = await $.tool.call({ tool: 'Read', file_path: 'src/store.ts' })
@@ -327,12 +566,14 @@ test('Note on card 2 after answering card 1 attaches to card 2 (not card 1) and 
       text: JSON.stringify({
         cards: [
           makeCardJson({
-            title: 'Card One',
+            claim: 'Card One keeps sqlite migrations deferred.',
+            counterClaim: 'Card One requires sqlite migrations upfront.',
             fingerprint: 'sqlite migrations',
             ifOther: 'add sqlite schema migrations',
           }),
           makeCardJson({
-            title: 'Card Two',
+            claim: 'Card Two drops legacy CLI flags immediately.',
+            counterClaim: 'Card Two keeps legacy CLI flags for compatibility.',
             fingerprint: 'cli flag deprecation',
             ifOther: 'keep legacy command flag',
           }),
@@ -434,7 +675,7 @@ test('dropped prompt and /command do not consume Option D whisper; next real pro
   // Next real user prompt receives the whisper once
   const realPrompt = await $.prompt.submit({ text: 'please proceed' })
   expect(Array.isArray(realPrompt.context)).toBe(true)
-  expect(realPrompt.context[0]).toContain('Session storage durability')
+  expect(realPrompt.context[0]).toContain('Session storage')
 
   // Subsequent prompt does not repeat it
   const secondPrompt = await $.prompt.submit({ text: 'another question' })
@@ -483,7 +724,7 @@ test('dropped prompt.submit preserves whisper for the following accepted prompt'
   shouldDrop = false
   const accepted = await $.prompt.submit({ text: 'good prompt' })
   expect(Array.isArray(accepted.context)).toBe(true)
-  expect(accepted.context[0]).toContain('Session storage durability')
+  expect(accepted.context[0]).toContain('Session storage')
 })
 
 test('Undo reverts answer latency and alignedStreak; /assumptions clear clears undo', async ($, on) => {
@@ -501,12 +742,14 @@ test('Undo reverts answer latency and alignedStreak; /assumptions clear clears u
           text: JSON.stringify({
             cards: [
               makeCardJson({
-                title: 'Agree One',
+                claim: 'SQLite storage stays single-node for v1.',
+                counterClaim: 'Postgres multi-node storage is needed immediately.',
                 fingerprint: 'sqlite storage',
                 ifOther: 'switch to postgres backend',
               }),
               makeCardJson({
-                title: 'Agree Two',
+                claim: 'CLI output stays JSON for downstream scripts.',
+                counterClaim: 'CLI output switches to YAML for human reading.',
                 fingerprint: 'cli output json',
                 ifOther: 'emit yaml instead of json',
               }),
@@ -559,9 +802,14 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
         value: {
           isAnswered: true,
           text: JSON.stringify({
-            cards: words.map((w) =>
-              makeCardJson({ title: w, fingerprint: `${w} ${w}x ${w}y`, ifOther: `${w}1 ${w}2 ${w}3` }),
-            ),
+          cards: words.map((w) =>
+            makeCardJson({
+              claim: w,
+              counterClaim: `${w} rival`,
+              fingerprint: `${w} ${w}x ${w}y`,
+              ifOther: `${w}1 ${w}2 ${w}3`,
+            }),
+          ),
           }),
         },
       }
@@ -570,7 +818,14 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
       value: {
         isAnswered: true,
         text: JSON.stringify({
-          cards: [makeCardJson({ title: 'Echo', fingerprint: 'echo logging verbosity', ifOther: 'silence echo output completely' })],
+          cards: [
+            makeCardJson({
+              claim: 'Echo stays silent.',
+              counterClaim: 'Echo logs verbosely.',
+              fingerprint: 'echo logging verbosity',
+              ifOther: 'silence echo output completely',
+            }),
+          ],
         }),
       },
     }
@@ -593,31 +848,31 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
 
   const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
   // Oldest (Alpha) was pushed out; Bravo is now first.
-  expect(await ui.find({ type: 'Text', text: /^Bravo$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Bravo/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /1 of 4/ })).toBeDefined()
 
   // Navigate forward and back
   await ui.press({ key: 'nav-next' })
-  expect(await ui.find({ type: 'Text', text: /^Charlie$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Charlie/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /2 of 4/ })).toBeDefined()
   await ui.press({ key: 'nav-prev' })
-  expect(await ui.find({ type: 'Text', text: /^Bravo$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Bravo/ })).toBeDefined()
 
   // Skip the card on screen
   await clock.advance(1000)
   await ui.press({ key: 'pick-skip' })
-  expect(await ui.find({ type: 'Text', text: /^Charlie$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Charlie/ })).toBeDefined()
 
   // Both the pushed-out and the skipped card sit in the Log with Restore
   await ui.press({ key: 'tab-log' })
-  expect(await ui.find({ type: 'Text', text: /Alpha \(pushed out\)/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /Bravo$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Alpha.*\(pushed out\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Bravo/ })).toBeDefined()
   const restores = await ui.findAll({ type: 'Button', text: 'Restore' })
   expect(restores).toHaveLength(2)
 
   // Restore puts the card back in front of the queue, on screen
   await ui.press({ key: (restores[0] as any).key })
-  expect(await ui.find({ type: 'Text', text: /^Bravo$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Bravo/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /1 of 4/ })).toBeDefined()
 
   await ui.unmount()
@@ -738,22 +993,49 @@ test('parallel tool calls at steps 4 & 5 still fire interval fork; simultaneous 
   expect(forkCalls).toBe(2)
 })
 
-test('seeded ledger in $.store restores pending cards and stats across session reload', async ($, on) => {
+test('seeded pre-upgrade ledger in $.store migrates answered decisions & old prdState cleanly', async ($, on) => {
   const seededStore = new Map<string, any>([
     [
       'ledger:sess-reload',
       {
         pending: [
           {
-            ...makeCardJson({ title: 'Restored from store' }),
+            // Pre-upgrade card without `kind` or `altitude`
+            title: 'Restored from store',
+            poleA: 'Keep JSON',
+            poleB: 'Use SQLite',
+            agentLeaning: 'A',
+            lens: 'durability-intent',
+            dimension: 'horizon',
+            fingerprint: 'restored store',
+            grounding: 'store.ts',
+            ifOther: 'use sqlite',
             id: 'c-99',
             createdTurn: 0,
             createdStep: 0,
             createdAt: 90_000,
           },
         ],
-        answered: [],
+        answered: [
+          {
+            title: 'Legacy answered decision',
+            poleA: 'Private repo',
+            poleB: 'Public repo',
+            agentLeaning: 'A',
+            answer: 'B',
+            note: '',
+            whisperConsumed: true,
+            lens: 'reversibility',
+            dimension: 'horizon',
+            fingerprint: 'repo vis',
+            grounding: 'gh repo create',
+            ifOther: 'make public',
+            id: 'c-98',
+          },
+        ],
         covered: [],
+        // Old prdState lacking `beliefsSinceDecision`
+        prdState: { lastAgentSlot: 'A', sameSlotStreak: 1, alignedStreak: 0 },
         stats: {
           forksRun: 3,
           forksEmpty: 1,
@@ -780,16 +1062,39 @@ test('seeded ledger in $.store restores pending cards and stats across session r
   expect(await ui.find({ type: 'Text', text: /Restored from store/ })).toBeDefined()
   await ui.unmount()
 
+  const pull = await $.tool.call({
+    tool: 'mcp__assumption-pulse__check_assumptions',
+    scope: 'notable',
+  })
+  expect(pull.result).toContain('Legacy answered decision')
+  expect(pull.result).toContain('DIVERGED')
+
   const statsRes = await $.command.run({ command: 'assumptions', args: 'stats' })
   expect(statsRes.text).toContain('Forks: 3')
   expect(statsRes.text).toContain('Cache read: 8000 tok')
 })
 
-test('You choose: delegates silently (no whisper) and is labelled in the full ledger', () => {
-  const delegated = { ...makeCardJson(), id: 'c-1', answer: 'delegate', note: '', whisperConsumed: false }
-  expect(buildWhisper([delegated])).toBeNull()
-  expect(formatLedgerForAgent([delegated], { scope: 'notable' }).returnedIds).toEqual([])
-  const all = formatLedgerForAgent([delegated], { scope: 'all' })
-  expect(all.returnedIds).toEqual(['c-1'])
-  expect(all.text).toContain('You choose (delegated to agent)')
+test('You choose / Don\'t care: delegates silently (no whisper) and is labelled in the full ledger', () => {
+  const delegatedDecision = { ...makeDecisionJson(), id: 'c-1', answer: 'delegate', note: '', whisperConsumed: false }
+  expect(buildWhisper([delegatedDecision])).toBeNull()
+  expect(formatLedgerForAgent([delegatedDecision], { scope: 'notable' }).returnedIds).toEqual([])
+  const allDecision = formatLedgerForAgent([delegatedDecision], { scope: 'all' })
+  expect(allDecision.returnedIds).toEqual(['c-1'])
+  expect(allDecision.text).toContain('You choose (delegated to agent)')
+
+  const delegatedBelief = {
+    kind: 'belief',
+    id: 'b-1',
+    title: 'Reactions stay session-scoped.',
+    oppositeClaim: 'Reactions accumulate across sessions.',
+    agentLeaning: 'A',
+    answer: 'delegate',
+    note: '',
+    lens: 'durability-intent',
+    dimension: 'horizon',
+    grounding: 'store.ts',
+    whisperConsumed: false,
+  }
+  expect(buildWhisper([delegatedBelief])).toBeNull()
+  expect(formatLedgerForAgent([delegatedBelief], { scope: 'all' }).text).toContain("Don't care (your call)")
 })
