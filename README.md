@@ -29,6 +29,7 @@ Run `/reload-plugins` if a session is already open.
 - `/assumptions probe` — Trigger an assumption probe immediately
 - `/assumptions stats` — Print session telemetry (forks, cache tokens, divergence rate, avg answer time)
 - `/assumptions clear` — Clear the pending queue
+- `/assumptions clear archive` — Empty the Log archive (skipped and pushed-out cards are otherwise kept until restored)
 
 ### Pane hotkeys (when pane is focused)
 - `a` / `b` — Pick pole A or B (or click the option itself)

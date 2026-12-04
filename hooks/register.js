@@ -23,6 +23,16 @@ const ANSWER_LOCK_MS = 300
 const MAX_RECENT_EVENTS = 16
 const MAX_COVERED_HISTORY = 40
 const MAX_ANSWERED_HISTORY = 100
+
+// Skipped / pushed-out cards are an archive: kept until restored or cleared.
+// Only regular answers fall off the history cap.
+function trimAnswered(list) {
+  const answers = list.filter((c) => c.answer !== 'skip')
+  const drop = Math.max(0, answers.length - MAX_ANSWERED_HISTORY)
+  if (drop === 0) return list
+  const dropIds = new Set(answers.slice(0, drop).map((c) => c.id))
+  return list.filter((c) => !dropIds.has(c.id))
+}
 const MAX_STORED_SESSIONS = 20
 const MAX_EVAL_BYTES = 1_500_000
 const LEDGER_INDEX_KEY = 'ledger:__index__'
@@ -205,7 +215,7 @@ function persistLedger($) {
   const targetSessionId = sessionId
   const snapshot = {
     pending,
-    answered: answered.slice(-MAX_ANSWERED_HISTORY),
+    answered: trimAnswered(answered),
     covered: covered.slice(-MAX_COVERED_HISTORY),
     samplerState,
     prdState,
@@ -254,7 +264,7 @@ async function loadLedger($) {
   if (saved && typeof saved === 'object') {
     pending = Array.isArray(saved.pending) ? saved.pending : []
     answered = Array.isArray(saved.answered)
-      ? saved.answered.slice(-MAX_ANSWERED_HISTORY)
+      ? trimAnswered(saved.answered)
       : []
     covered = Array.isArray(saved.covered)
       ? saved.covered.slice(-MAX_COVERED_HISTORY)
@@ -528,7 +538,7 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   }
 
   const prevAlignedStreak = prdState.alignedStreak ?? 0
-  answered = [...answered, answeredCard].slice(-MAX_ANSWERED_HISTORY)
+  answered = trimAnswered([...answered, answeredCard])
 
   const diverged = isDivergent(answeredCard)
   stats.cardsAnswered += 1
@@ -623,7 +633,7 @@ function archiveCards(cards, at) {
       note: '',
       whisperConsumed: true,
     })),
-  ].slice(-MAX_ANSWERED_HISTORY)
+  ]
 }
 
 // Put a card at the front of the queue and show it; overflow goes to the archive.
@@ -874,6 +884,14 @@ export function register(on, options = {}) {
       await persistLedger($)
       return { text: 'Cleared pending assumption queue.', isTextDisplayOnly: true }
     }
+    if (arg === 'clear archive') {
+      const before = answered.length
+      answered = answered.filter((c) => c.answer !== 'skip')
+      if (lastUndo?.card && !answered.some((c) => c.id === lastUndo.card.id)) lastUndo = null
+      $.ui.invalidate('ui.render')
+      await persistLedger($)
+      return { text: `Cleared ${before - answered.length} archived card(s) from the Log.`, isTextDisplayOnly: true }
+    }
     if (arg === 'probe') {
       userDismissedPane = false
       await openPaneSafe($, { focus: true })
@@ -976,7 +994,7 @@ export function register(on, options = {}) {
       } else {
         body = [...answered]
           .reverse()
-          .slice(0, 12)
+          .filter((c, i, arr) => c.answer === 'skip' || arr.slice(0, i).filter((x) => x.answer !== 'skip').length < 12)
           .map((c) => {
             const lean = c.agentLeaning === 'unknown' ? '?' : c.agentLeaning
             const tag =
