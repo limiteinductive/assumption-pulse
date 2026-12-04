@@ -18,19 +18,25 @@ export const ALTITUDES = [
     id: 'mechanism',
     label: 'Mechanism',
     guidance:
-      "Excavate an unverified belief about the user's real-world environment, data scale, deployment/CI setup, or existing system quirks that the agent cannot verify from local files alone.",
+      "Excavate an unverified belief about the user's real-world environment, data scale, deployment/device reality, or external constraints that the agent cannot verify from local files alone.",
   },
   {
     id: 'behavior',
     label: 'Behavior',
     guidance:
-      'Excavate an unstated belief about how the user or other people think, work, notice things, or will actually use this in practice.',
+      'Zoom out to real-world human psychology & 2-weeks-later reality: what habit, laziness, friction threshold, trust failure, or real-life workaround could make the user quietly abandon or misuse this — NOT just a UI field detail.',
   },
   {
     id: 'frame',
     label: 'Frame',
     guidance:
-      'Excavate a big-picture/meta belief about the real goal, the true bottleneck, the durability tier (hack vs. shortcut vs. long-term), or whether a whole component needs to exist at all.',
+      'Challenge the premise or zoom WAY out: are we even building the right thing, solving the real bottleneck, or over-building when a radically simpler vehicle/workaround or cutting half the scope would win? Question non-goals, kill-your-darlings, and durability tier (hack vs. shortcut vs. long-term).',
+  },
+  {
+    id: 'strategy',
+    label: 'Strategy & Taste',
+    guidance:
+      'Probe out-of-distribution territory beyond code details: product philosophy & aesthetic feel (opinionated minimal vs. power-user control), sequencing/opportunity cost (what actually matters THIS week vs. later), worst-case regret/risk asymmetry, future evolution, or meta-collaboration style (how aggressively Claude should push back vs. execute).',
   },
 ]
 
@@ -500,7 +506,7 @@ export function buildForkPrompt({
     ? 'Tension boost: the user aligned with the last few cards. Dig deeper for a genuinely uncomfortable, lower-confidence, or surprising belief—still return {"cards":[]} if none exists.'
     : 'Uncertainty bar: ONLY emit a belief if your confidence in it is <= 75% (or being wrong would quietly waste significant effort). Drop anything a user would obviously nod yes to.'
 
-  const cadenceLine = `Find up to ${countTarget} distinct, still-unasked hidden assumptions the current approach relies on; each must change a different next action if wrong (return {"cards":[]} only if nothing distinct and real remains; never emit boilerplate).`
+  const cadenceLine = `Find up to ${countTarget} distinct, still-unasked hidden assumptions; each must meaningfully change product direction, scope/priority, taste/UX philosophy, collaboration style, or an implementation choice if wrong (return {"cards":[]} only if nothing distinct and real remains; never emit boilerplate).`
 
   const fallbackContext = isStandaloneFallback
     ? [
@@ -514,34 +520,41 @@ export function buildForkPrompt({
     ? [
         'Return strict JSON inside {"cards":[...]} (prefer "belief"; at most ONE "decision" card ONLY if an irreducible architectural fork cannot be stated better as a belief):',
         '{"cards":[',
-        '  {"kind":"belief","claim":"<positive assumption <= 125 chars>","counterClaim":"<mutually exclusive positive rival <= 125 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 80 chars","ifOther":"what changes if rival holds"},',
-        '  {"kind":"decision","title":"<= 64 chars","poleA":"<= 80 chars","poleB":"<= 80 chars","agentLeaning":"A|B|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 80 chars","ifOther":"what changes if other pole is picked"}',
+        '  {"kind":"belief","claim":"<positive assumption <= 125 chars>","counterClaim":"<mutually exclusive positive rival <= 125 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame|strategy","lens":"<one of the suggested lens ids>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace or goal ref <= 80 chars","ifOther":"what changes if rival holds"},',
+        '  {"kind":"decision","title":"<= 64 chars","poleA":"<= 80 chars","poleB":"<= 80 chars","agentLeaning":"A|B|unknown","altitude":"mechanism|behavior|frame|strategy","lens":"<one of the suggested lens ids>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace or goal ref <= 80 chars","ifOther":"what changes if other pole is picked"}',
         ']}',
       ].join('\n')
     : [
         'Emit ONLY "belief" cards inside {"cards":[...]} (do NOT emit "decision" cards in this probe):',
-        '{"cards":[{"kind":"belief","claim":"<positive assumption <= 125 chars>","counterClaim":"<mutually exclusive positive rival <= 125 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame","lens":"<valid lens id>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace ref <= 80 chars","ifOther":"what changes if rival holds"}]}',
+        '{"cards":[{"kind":"belief","claim":"<positive assumption <= 125 chars>","counterClaim":"<mutually exclusive positive rival <= 125 chars>","agentBets":"claim|counterClaim|unknown","altitude":"mechanism|behavior|frame|strategy","lens":"<one of the suggested lens ids>","dimension":"<dimension>","fingerprint":"2-4 word topic","grounding":"concrete trace or goal ref <= 80 chars","ifOther":"what changes if rival holds"}]}',
       ].join('\n')
+
+  const oodRule =
+    altitude.id === 'mechanism'
+      ? 'Altitude focus (mechanism): one concrete unverified constraint in the user\'s real-world environment, data, or devices.'
+      : `Altitude focus (${altitude.id} — ZOOM OUT BEYOND IMPLEMENTATION DETAILS): DO NOT ask narrow feature-spec or "<fact>, so the code needs <tweak>" questions. Step back and challenge the bigger picture: premise/inversion, opportunity cost, product feel/taste, 2-weeks-later abandonment psychology, hard non-goals, or how Claude should collaborate with the user.`
 
   return [
     'SIDE-CHANNEL ASSUMPTION EXCAVATION — you have NO tools here. Answer immediately in STRICT JSON ONLY with minimal deliberation (no markdown fences, no prose, do NOT continue the task).',
     '',
-    'Your job is NOT to ask surface micro-decisions ("Should button X do A or B?", "Which tab?", "Which flag name?").',
-    `Instead, EXCAVATE ONE LEVEL DEEPER: start from concrete work you are doing, ask "what non-obvious, unstated BELIEF about the user, their real-world environment, the horizon, or the problem frame has to be true for this work to make sense?", and emit 0 to ${countTarget} atomic cards.`,
+    'Your job is NOT to ask surface micro-decisions ("Should button X do A or B?", "Which flag?") and NOT to repeat narrow implementation-detail checks over and over.',
+    `Instead, EXCAVATE ONE LEVEL DEEPER across the FULL aperture of the project — premise, product taste, human psychology, sequencing/opportunity cost, non-goals, collaboration style, AND occasionally environment reality — and emit 0 to ${countTarget} atomic cards.`,
     cadenceLine,
+    oodRule,
     fallbackContext,
     '',
-    'Domain-neutral examples across the 3 altitudes (notice every claim is user-judgeable, NOT a library API fact the agent should just look up):',
+    'Wide-aperture examples across all 4 altitudes (notice how strategy/frame/behavior challenge the bigger picture instead of justifying the last line of code):',
+    '- [frame]     claim="A rough prototype you can actually use tomorrow beats spending today getting the core engine architecture clean." / counterClaim="Getting the core data model and engine right upfront beats shipping a fragile prototype tomorrow."',
+    '- [strategy]  claim="You want Claude to push back hard and cut complexity aggressively, even when it trims features you just asked for." / counterClaim="You want Claude to build the full vision you describe first and trim only after you try it."',
+    '- [behavior]  claim="If using this takes more than 5 seconds of friction in the moment, you will quietly abandon it within two weeks." / counterClaim="You will tolerate moderate friction as long as the tool gives you noticeably sharper guidance."',
     '- [mechanism] claim="Production traffic stays below ~10k rows per tenant, so in-memory aggregation is safe." / counterClaim="Enterprise tenants already exceed ~100k rows and will choke in-memory aggregation."',
-    '- [behavior]  claim="Analysts export this CSV once at month-end rather than re-running it interactively all week." / counterClaim="Analysts re-run this export repeatedly during the week and will feel any slowness."',
-    '- [frame]     claim="This script is a throwaway one-off migration hack to delete once the backfill finishes." / counterClaim="This script will stay in the repo as a recurring tool other engineers run."',
     '',
     `Trigger: ${reason}`,
     `Target altitude (${altitude.id}): ${altitude.guidance}`,
     'Recent session activity:',
     eventsBlock,
     '',
-    'Suggested epistemic lenses to check first (state the BELIEF behind the lens; you may pick another valid lens id from the catalog below if it fits much better, and set `altitude` to the card\'s true altitude):',
+    'Assigned epistemic lenses for THIS probe (PICK FROM THESE FIRST — do NOT fall back to generic environment/UI-tweak lenses unless listed here):',
     lensesBlock,
     '',
     'Valid lens ids by dimension:',
@@ -558,10 +571,11 @@ export function buildForkPrompt({
     tensionLine,
     '',
     'Hard rules:',
-    '1. USER-JUDGEABLE ONLY: the user must be better placed than you to judge the claim (their intent, real-world environment/scale, habits, priorities, risk tolerance). NEVER ask the user to guess a library/API/runtime fact you can check yourself.',
+    '1. USER-JUDGEABLE ONLY: the user must be better placed than you to judge the claim (their intent, taste, risk tolerance, priorities, real-world habits, or environment). NEVER ask the user to guess a library/API/codebase fact you can check yourself.',
     '2. MUTUALLY EXCLUSIVE & EXHAUSTIVE PAIR: for every "belief" card, `claim` and `counterClaim` must predict INCOMPATIBLE outcomes for the EXACT same actor, situation, and observable—so both cannot be true at once, and rejecting one implies favoring the other. Both must be positive declarative sentences (NEVER a clumsy "not ..." copy of `claim`, NEVER a question ending in "?").',
-    '3. Set `agentBets` to "claim" if your current work implicitly relies on `claim`, "counterClaim" if you suspect your current work may be wrong in favor of `counterClaim`, or "unknown".',
-    '4. Grounded in concrete recent work or task frame—ban generic "add tests / error handling / validation / logging" boilerplate.',
+    '3. AVOID IMPLEMENTATION MONOCULTURE: vary your angle and sentence structure. Do NOT keep emitting "<user fact>, so the app needs <feature>" — include premise challenges, trade-offs, taste/feel, abandonment risks, and collaboration style.',
+    '4. Set `agentBets` to "claim" if your current approach implicitly relies on `claim`, "counterClaim" if you suspect your current approach may be wrong in favor of `counterClaim`, or "unknown".',
+    '5. Grounded in this session\'s real goals or work—ban generic "add tests / error handling / validation / logging" boilerplate.',
     '',
     schemaBlock,
   ].join('\n')

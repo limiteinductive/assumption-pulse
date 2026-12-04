@@ -1528,11 +1528,65 @@ export function register(on, options = {}) {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const redraw = () => $.ui.invalidate('ui.render')
 
-    // Clean top bar: plain tabs with NO numbered shortcut badges; show probing… only when queue is empty
+    // Sync cursor before building header so nav (‹ 1 of 3 ›) sits cleanly on the top bar
+    if (activeTab === 'queue' && pending.length > 0) {
+      const viewedIdx = viewedId ? pending.findIndex((c) => c.id === viewedId) : -1
+      if (viewedIdx !== -1) cursor = viewedIdx
+      if (cursor >= pending.length) cursor = pending.length - 1
+      if (cursor < 0) cursor = 0
+      viewedId = pending[cursor].id
+    }
+
+    const navTo = (delta) => () => {
+      const target = cursor + delta
+      if (target < 0 || target >= pending.length) return
+      stopDictation()
+      dictateError = null
+      cursor = target
+      viewedId = pending[target].id
+      redraw()
+    }
+
+    const headerRight =
+      activeTab === 'queue' && pending.length > 1
+        ? [
+            Box({
+              flexDirection: 'row',
+              alignItems: 'center',
+              columnGap: 'sm',
+              children: [
+                Button({
+                  key: 'nav-prev',
+                  label: '‹',
+                  plain: true,
+                  dimColor: cursor === 0,
+                  onPress: navTo(-1),
+                }),
+                Text({
+                  size: 'caption',
+                  dimColor: true,
+                  children: [`${cursor + 1} of ${pending.length}`],
+                }),
+                Button({
+                  key: 'nav-next',
+                  label: '›',
+                  plain: true,
+                  dimColor: cursor === pending.length - 1,
+                  onPress: navTo(1),
+                }),
+              ],
+            }),
+          ]
+        : forkInFlight && pending.length === 0
+          ? [Text({ size: 'caption', dimColor: true, children: ['probing…'] })]
+          : []
+
+    // Clean balanced top bar: tabs on left, pagination or status on right
     const headerRow = Box({
       flexDirection: 'row',
       justifyContent: 'space-between',
       alignItems: 'center',
+      width: '100%',
       children: [
         Box({
           flexDirection: 'row',
@@ -1566,9 +1620,7 @@ export function register(on, options = {}) {
             }),
           ],
         }),
-        ...(forkInFlight && pending.length === 0
-          ? [Text({ size: 'caption', dimColor: true, children: ['probing…'] })]
-          : []),
+        ...headerRight,
       ],
     })
 
@@ -1684,6 +1736,13 @@ export function register(on, options = {}) {
                       onPress: pickEditedStance('idk'),
                     }),
                     Button({
+                      key: `edit-delegate-${c.id}`,
+                      label: stanceLabel('delegate', 'You choose'),
+                      plain: true,
+                      dimColor: c.answer !== 'delegate',
+                      onPress: pickEditedStance('delegate'),
+                    }),
+                    Button({
                       key: `edit-unclear-${c.id}`,
                       label: stanceLabel('unclear', 'Unclear'),
                       plain: true,
@@ -1757,51 +1816,46 @@ export function register(on, options = {}) {
                 flexDirection: 'column',
                 rowGap: 'sm',
                 width: '100%',
+                borderStyle: 'round',
+                borderDimColor: true,
+                paddingX: 'md',
+                paddingY: 'sm',
                 children: [
                   editStanceControls,
-                  Input({
-                    key: `edit-note-${c.id}`,
-                    label: 'Note',
-                    placeholder: 'Add or edit note (Enter to save)',
-                    value: editingLogNote,
-                    rows: 3,
-                    submitLabel: 'save',
-                    onInput: (value) => {
-                      editingLogNote = value
-                    },
-                    onSubmit: async (value) => {
-                      await handleEditAnswer($, c.id, c.answer, value)
-                      editingLogId = null
-                      editingLogNote = ''
-                      redraw()
-                    },
-                  }),
                   Box({
-                    flexDirection: 'row',
-                    columnGap: 'sm',
+                    flexDirection: 'column',
+                    rowGap: 'xs',
+                    width: '100%',
                     children: [
-                      Button({
-                        key: `edit-save-note-${c.id}`,
-                        label: 'Save note',
-                        onPress: async () => {
-                          await handleEditAnswer($, c.id, c.answer, editingLogNote)
-                          editingLogId = null
-                          editingLogNote = ''
-                          redraw()
+                      Text({ size: 'caption', dimColor: true, children: ['Note'] }),
+                      Input({
+                        key: `edit-note-${c.id}`,
+                        placeholder: 'Add or edit note…',
+                        value: editingLogNote,
+                        rows: 2,
+                        submitLabel: 'Save',
+                        onInput: (value) => {
+                          editingLogNote = value
                         },
-                      }),
-                      Button({
-                        key: `edit-cancel-${c.id}`,
-                        label: 'Done',
-                        plain: true,
-                        dimColor: true,
-                        onPress: () => {
+                        onSubmit: async (value) => {
+                          await handleEditAnswer($, c.id, c.answer, value)
                           editingLogId = null
                           editingLogNote = ''
                           redraw()
                         },
                       }),
                     ],
+                  }),
+                  Button({
+                    key: `edit-cancel-${c.id}`,
+                    label: 'Done',
+                    plain: true,
+                    dimColor: true,
+                    onPress: () => {
+                      editingLogId = null
+                      editingLogNote = ''
+                      redraw()
+                    },
                   }),
                 ],
               }),
@@ -1868,24 +1922,9 @@ export function register(on, options = {}) {
         Box({ flexDirection: 'row', flexWrap: 'wrap', columnGap: 'md', children: emptyControls }),
       ]
     } else {
-      const viewedIdx = viewedId ? pending.findIndex((c) => c.id === viewedId) : -1
-      if (viewedIdx !== -1) cursor = viewedIdx
-      if (cursor >= pending.length) cursor = pending.length - 1
-      if (cursor < 0) cursor = 0
       const card = pending[cursor]
-      viewedId = card.id
       const cardId = card.id
       const belief = isBeliefCard(card)
-
-      const navTo = (delta) => () => {
-        const target = cursor + delta
-        if (target < 0 || target >= pending.length) return
-        stopDictation()
-        dictateError = null
-        cursor = target
-        viewedId = pending[target].id
-        redraw()
-      }
 
       const poleButton = (key, hotkey, choice, text) =>
         Box({
@@ -1983,15 +2022,6 @@ export function register(on, options = {}) {
                       await recordAnswer($, cardId, 'idk')
                     },
                   }),
-                  Button({
-                    key: 'pick-delegate',
-                    label: 'You choose',
-                    plain: true,
-                    dimColor: true,
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'delegate')
-                    },
-                  }),
                 ],
               }),
             ],
@@ -1999,16 +2029,46 @@ export function register(on, options = {}) {
 
       const isDictatingHere = dictatingCardId === cardId
 
-      // Clean utility row without noisy shortcut badges
-      const utilityChildren = []
+      const claimChildren = [Text({ size: 'body', weight: 'semibold', children: [card.title] })]
+      if (card.grounding) {
+        claimChildren.push(Text({ size: 'footnote', dimColor: true, children: [card.grounding] }))
+      }
+
+      // Focal card framing claim + grounding + primary stance controls
+      const cardContainer = Box({
+        flexDirection: 'column',
+        rowGap: 'md',
+        width: '100%',
+        borderStyle: 'round',
+        borderDimColor: true,
+        paddingX: 'md',
+        paddingY: 'md',
+        children: [
+          Box({
+            flexDirection: 'column',
+            rowGap: 'xs',
+            children: claimChildren,
+          }),
+          answerControls,
+        ],
+      })
+
+      // Flush-left Note section: caption + Dictate on header row, label-less 2-row Input underneath
+      const noteHeaderChildren = [
+        Text({
+          size: 'caption',
+          dimColor: true,
+          children: [isDictatingHere && !dictateStarting ? 'Note · listening…' : 'Note'],
+        }),
+      ]
       if (dictationAvailable) {
-        utilityChildren.push(
+        noteHeaderChildren.push(
           Button({
             key: 'dictate-note',
             label: isDictatingHere
               ? dictateStarting
                 ? 'Starting mic…'
-                : '● Stop dictating'
+                : '● Stop'
               : 'Dictate',
             plain: true,
             dimColor: !isDictatingHere,
@@ -2018,45 +2078,24 @@ export function register(on, options = {}) {
           }),
         )
       }
-      utilityChildren.push(
-        Button({
-          key: 'pick-unclear',
-          label: 'Unclear',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'unclear')
-          },
-        }),
-        Button({
-          key: 'pick-skip',
-          label: 'Skip',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'skip')
-          },
-        }),
-      )
-
-      const utilityRow = Box({
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        columnGap: 'md',
-        children: utilityChildren,
-      })
 
       const currentNoteValue =
         typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : (card.pendingNote ?? '')
 
       const noteBoxChildren = [
+        Box({
+          flexDirection: 'row',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          width: '100%',
+          children: noteHeaderChildren,
+        }),
         Input({
           key: `note-input-${cardId}`,
-          label: isDictatingHere && !dictateStarting ? 'Note (listening…)' : 'Note',
           placeholder: 'Optional note — sent with your answer',
           value: currentNoteValue,
-          rows: 3,
-          submitLabel: 'save',
+          rows: 2,
+          submitLabel: 'Save',
           onInput: (value) => {
             noteDrafts[cardId] = value
           },
@@ -2071,52 +2110,48 @@ export function register(on, options = {}) {
 
       const noteBox = Box({
         flexDirection: 'column',
-        rowGap: 'sm',
+        rowGap: 'xs',
         width: '100%',
         children: noteBoxChildren,
       })
 
-      const claimChildren = []
-      if (pending.length > 1) {
-        claimChildren.push(
-          Box({
-            flexDirection: 'row',
-            columnGap: 'sm',
-            children: [
-              Button({
-                key: 'nav-prev',
-                label: '‹',
-                plain: true,
-                dimColor: cursor === 0,
-                onPress: navTo(-1),
-              }),
-              Text({ size: 'caption', dimColor: true, children: [`${cursor + 1} of ${pending.length}`] }),
-              Button({
-                key: 'nav-next',
-                label: '›',
-                plain: true,
-                dimColor: cursor === pending.length - 1,
-                onPress: navTo(1),
-              }),
-            ],
+      // Clean utility row: You choose (silent delegation) · Unclear · Skip
+      const utilityRow = Box({
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        columnGap: 'md',
+        children: [
+          Button({
+            key: 'pick-delegate',
+            label: 'You choose',
+            plain: true,
+            dimColor: true,
+            onPress: async () => {
+              await recordAnswer($, cardId, 'delegate')
+            },
           }),
-        )
-      }
-      claimChildren.push(Text({ size: 'body', weight: 'semibold', children: [card.title] }))
-      if (card.grounding) {
-        claimChildren.push(Text({ size: 'footnote', dimColor: true, children: [card.grounding] }))
-      }
+          Button({
+            key: 'pick-unclear',
+            label: 'Unclear',
+            plain: true,
+            dimColor: true,
+            onPress: async () => {
+              await recordAnswer($, cardId, 'unclear')
+            },
+          }),
+          Button({
+            key: 'pick-skip',
+            label: 'Skip',
+            plain: true,
+            dimColor: true,
+            onPress: async () => {
+              await recordAnswer($, cardId, 'skip')
+            },
+          }),
+        ],
+      })
 
-      body = [
-        Box({
-          flexDirection: 'column',
-          rowGap: 'sm',
-          children: claimChildren,
-        }),
-        answerControls,
-        noteBox,
-        utilityRow,
-      ]
+      body = [cardContainer, noteBox, utilityRow]
     }
 
     // Concise receipt + Undo beside it (previous claim & agent leaning stay calmly in the Log)

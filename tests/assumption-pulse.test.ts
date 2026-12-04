@@ -602,7 +602,7 @@ test('always-open Note on card 2 after answering card 1 attaches to card 2 (not 
   const noteField: any = await ui.find({ type: 'Input' })
   expect(noteField).toBeDefined()
   expect(noteField.key).toMatch(/^note-input-/)
-  expect(noteField.props?.rows).toBeGreaterThanOrEqual(3)
+  expect(noteField.props?.rows).toBeGreaterThanOrEqual(2)
 
   await ui.input({ key: noteField.key, text: 'partial draft', kind: 'change' })
   // Trigger a redraw via turn.start — draft survives
