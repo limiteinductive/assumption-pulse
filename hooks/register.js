@@ -89,6 +89,12 @@ let logLimit = LOG_PAGE_SIZE
 let cursor = 0 // index into pending of the card on screen
 let viewedId = null // id of the card on screen, so it stays put when the queue shifts
 let noteDrafts = {} // cardId -> live note draft for the always-open Note input
+let dictationAvailable = false
+let dictatingCardId = null
+let dictateStarting = false
+let dictateError = null
+let activeDictateStream = null
+let dictateSessionSeq = 0
 let editingLogId = null
 let editingLogNote = ''
 let lastAnswerAt = -Infinity
@@ -157,6 +163,7 @@ function isAgentWorking() {
 function resetSessionState() {
   sessionGeneration += 1
   abortActiveAutoFork()
+  stopDictation()
   activeForkController = null
   activeForkWasAuto = false
   pending = []
@@ -425,6 +432,167 @@ async function openPaneSafe($, { focus = false } = {}) {
     return placed
   } catch {
     return { isPlaced: false }
+  }
+}
+
+function stopDictation() {
+  dictateSessionSeq += 1
+  const stream = activeDictateStream
+  activeDictateStream = null
+  dictatingCardId = null
+  dictateStarting = false
+  if (stream) {
+    try {
+      void stream.return?.()
+    } catch {
+      // Ignore stream cleanup errors
+    }
+  }
+}
+
+async function detectDictationSupport($) {
+  try {
+    dictationAvailable = Boolean(await $.fs.exists('/usr/bin/swiftc'))
+  } catch {
+    dictationAvailable = false
+  }
+}
+
+async function startDictation($, cardId) {
+  if (dictatingCardId === cardId) {
+    stopDictation()
+    $.ui.invalidate('ui.render')
+    return
+  }
+
+  stopDictation()
+  const gen = sessionGeneration
+  const mySeq = ++dictateSessionSeq
+  const card = pending.find((c) => c.id === cardId)
+  const baseText = (
+    typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : (card?.pendingNote ?? '')
+  ).trim()
+
+  dictatingCardId = cardId
+  dictateStarting = true
+  dictateError = null
+  $.ui.invalidate('ui.render')
+
+  try {
+    const env = await $.process.hookEnv()
+    if (mySeq !== dictateSessionSeq || gen !== sessionGeneration) return
+
+    const pluginRoot = env?.CLAUDE_PLUGIN_ROOT
+    const pluginData = env?.CLAUDE_PLUGIN_DATA
+    if (!pluginRoot || !pluginData) {
+      dictateError = 'Dictation unavailable: plugin environment paths missing.'
+      dictatingCardId = null
+      dictateStarting = false
+      $.ui.invalidate('ui.render')
+      return
+    }
+
+    const srcPath = `${pluginRoot}/scripts/dictate.swift`
+    const binPath = `${pluginData}/dictate-macos-v1`
+
+    let hasBin = false
+    try {
+      hasBin = Boolean(await $.fs.exists(binPath))
+    } catch {
+      hasBin = false
+    }
+
+    if (!hasBin) {
+      const compiled = await $.process.run(['/usr/bin/swiftc', '-O', srcPath, '-o', binPath], {
+        timeoutMs: 30_000,
+      })
+      if (mySeq !== dictateSessionSeq || gen !== sessionGeneration) return
+      if (!compiled || compiled.exitCode !== 0) {
+        dictateError = 'Could not compile macOS dictation helper (check Xcode Command Line Tools).'
+        dictatingCardId = null
+        dictateStarting = false
+        $.ui.invalidate('ui.render')
+        return
+      }
+    }
+
+    const stream = $.process.spawn({ argv: [binPath] })
+    if (mySeq !== dictateSessionSeq || gen !== sessionGeneration) {
+      try {
+        void stream.return?.()
+      } catch {
+        // Ignore
+      }
+      return
+    }
+    activeDictateStream = stream
+
+    void (async () => {
+      let stdoutBuf = ''
+      let stderrBuf = ''
+      try {
+        for await (const chunk of stream) {
+          if (mySeq !== dictateSessionSeq || gen !== sessionGeneration) break
+          if (chunk.stream === 'stdout') {
+            stdoutBuf += chunk.text
+            const lines = stdoutBuf.split('\n')
+            stdoutBuf = lines.pop() ?? ''
+            for (const line of lines) {
+              const trimmed = line.trim()
+              if (!trimmed) continue
+              try {
+                const parsed = JSON.parse(trimmed)
+                if (typeof parsed?.text === 'string') {
+                  dictateStarting = false
+                  const spoken = parsed.text.trim()
+                  noteDrafts[cardId] =
+                    baseText && spoken ? `${baseText} ${spoken}` : spoken || baseText
+                  $.ui.invalidate('ui.render')
+                }
+              } catch {
+                // Ignore non-JSON stdout noise
+              }
+            }
+          } else if (chunk.stream === 'stderr') {
+            stderrBuf += chunk.text
+            const lines = stderrBuf.split('\n')
+            stderrBuf = lines.pop() ?? ''
+            for (const line of lines) {
+              const trimmed = line.trim()
+              if (trimmed === 'READY') {
+                dictateStarting = false
+                $.ui.invalidate('ui.render')
+              } else if (trimmed.startsWith('ERR: ')) {
+                dictateError = trimmed.slice(5).trim()
+                $.ui.invalidate('ui.render')
+              }
+            }
+          }
+        }
+      } catch {
+        if (mySeq === dictateSessionSeq && !dictateError) {
+          dictateError = 'Dictation stopped unexpectedly.'
+        }
+      } finally {
+        if (mySeq === dictateSessionSeq) {
+          activeDictateStream = null
+          dictatingCardId = null
+          dictateStarting = false
+          try {
+            $.ui.invalidate('ui.render')
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    })()
+  } catch {
+    if (mySeq === dictateSessionSeq) {
+      dictateError = 'Could not start macOS dictation.'
+      dictatingCardId = null
+      dictateStarting = false
+      $.ui.invalidate('ui.render')
+    }
   }
 }
 
@@ -869,7 +1037,11 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     cardId: card.id,
   }
 
+  if (dictatingCardId === cardId) {
+    stopDictation()
+  }
   delete noteDrafts[cardId]
+  dictateError = null
   // User activity resets backoff and requests immediate refill if queue <= 3
   consecutiveEmptyForks = 0
   $.ui.invalidate('ui.render')
@@ -1129,6 +1301,7 @@ export function register(on, options = {}) {
 
     await loadLedger($)
     await syncPaneOpenFromHost($)
+    await detectDictationSupport($)
     startHeartbeat($)
     return next(e)
   })
@@ -1285,11 +1458,13 @@ export function register(on, options = {}) {
       return { text: formatStatsSummary(), isTextDisplayOnly: true }
     }
     if (arg === 'clear') {
+      stopDictation()
       stats.cardsExpired += pending.length
       pending = []
       lastUndo = null
       lastReceipt = null
       noteDrafts = {}
+      dictateError = null
       editingLogId = null
       editingLogNote = ''
       $.ui.invalidate('ui.render')
@@ -1311,6 +1486,7 @@ export function register(on, options = {}) {
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE_ID) {
       paneOpen = false
+      stopDictation()
       if (e.origin?.kind === 'person') {
         userDismissedPane = true
         abortActiveAutoFork()
@@ -1380,6 +1556,7 @@ export function register(on, options = {}) {
               plain: true,
               dimColor: activeTab !== 'log',
               onPress: () => {
+                stopDictation()
                 activeTab = 'log'
                 logLimit = LOG_PAGE_SIZE
                 editingLogId = null
@@ -1703,6 +1880,8 @@ export function register(on, options = {}) {
       const navTo = (delta) => () => {
         const target = cursor + delta
         if (target < 0 || target >= pending.length) return
+        stopDictation()
+        dictateError = null
         cursor = target
         viewedId = pending[target].id
         redraw()
@@ -1818,55 +1997,83 @@ export function register(on, options = {}) {
             ],
           })
 
+      const isDictatingHere = dictatingCardId === cardId
+
       // Clean utility row without noisy shortcut badges
+      const utilityChildren = []
+      if (dictationAvailable) {
+        utilityChildren.push(
+          Button({
+            key: 'dictate-note',
+            label: isDictatingHere
+              ? dictateStarting
+                ? 'Starting mic…'
+                : '● Stop dictating'
+              : 'Dictate',
+            plain: true,
+            dimColor: !isDictatingHere,
+            onPress: async () => {
+              await startDictation($, cardId)
+            },
+          }),
+        )
+      }
+      utilityChildren.push(
+        Button({
+          key: 'pick-unclear',
+          label: 'Unclear',
+          plain: true,
+          dimColor: true,
+          onPress: async () => {
+            await recordAnswer($, cardId, 'unclear')
+          },
+        }),
+        Button({
+          key: 'pick-skip',
+          label: 'Skip',
+          plain: true,
+          dimColor: true,
+          onPress: async () => {
+            await recordAnswer($, cardId, 'skip')
+          },
+        }),
+      )
+
       const utilityRow = Box({
         flexDirection: 'row',
         flexWrap: 'wrap',
         columnGap: 'md',
-        children: [
-          Button({
-            key: 'pick-unclear',
-            label: 'Unclear',
-            plain: true,
-            dimColor: true,
-            onPress: async () => {
-              await recordAnswer($, cardId, 'unclear')
-            },
-          }),
-          Button({
-            key: 'pick-skip',
-            label: 'Skip',
-            plain: true,
-            dimColor: true,
-            onPress: async () => {
-              await recordAnswer($, cardId, 'skip')
-            },
-          }),
-        ],
+        children: utilityChildren,
       })
 
       const currentNoteValue =
         typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : (card.pendingNote ?? '')
 
+      const noteBoxChildren = [
+        Input({
+          key: `note-input-${cardId}`,
+          label: isDictatingHere && !dictateStarting ? 'Note (listening…)' : 'Note',
+          placeholder: 'Optional note — sent with your answer',
+          value: currentNoteValue,
+          rows: 3,
+          submitLabel: 'save',
+          onInput: (value) => {
+            noteDrafts[cardId] = value
+          },
+          onSubmit: async (value) => {
+            await handleNoteSubmit($, cardId, value)
+          },
+        }),
+      ]
+      if (dictateError) {
+        noteBoxChildren.push(Text({ size: 'caption', dimColor: true, children: [dictateError] }))
+      }
+
       const noteBox = Box({
         flexDirection: 'column',
+        rowGap: 'sm',
         width: '100%',
-        children: [
-          Input({
-            key: `note-input-${cardId}`,
-            label: 'Note',
-            placeholder: 'Optional note — sent with your answer',
-            value: currentNoteValue,
-            rows: 3,
-            submitLabel: 'save',
-            onInput: (value) => {
-              noteDrafts[cardId] = value
-            },
-            onSubmit: async (value) => {
-              await handleNoteSubmit($, cardId, value)
-            },
-          }),
-        ],
+        children: noteBoxChildren,
       })
 
       const claimChildren = []

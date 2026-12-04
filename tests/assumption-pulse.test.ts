@@ -1445,3 +1445,76 @@ test('session.state busy keeps probes firing every <= 5s with low-effort fork an
   await clock.advance(30_000)
   expect(seenEfforts.length).toBe(countAtIdle)
 })
+
+test('macOS Dictate compiles helper once, streams speech into Note box, and sends it with the answer', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  const compiledArgvs: any[] = []
+  let spawnedArgv: any = null
+
+  on('fs.exists', (_$: any, e: any) => {
+    if (e.path === '/usr/bin/swiftc') return { value: true }
+    return { value: false }
+  })
+  on('process.hookEnv', () => ({
+    value: {
+      CLAUDE_PLUGIN_ROOT: '/plugin',
+      CLAUDE_PLUGIN_DATA: '/plugin-data',
+    },
+  }))
+  on('process.run', (_$: any, e: any) => {
+    compiledArgvs.push(e.argv)
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('process.spawn', async function* (_$: any, e: any) {
+    spawnedArgv = e.argv
+    yield { stream: 'stderr', text: 'READY\n' }
+    yield { stream: 'stdout', text: '{"text":"Prefer wireless APK","final":false}\n' }
+    yield { stream: 'stdout', text: '{"text":"Prefer wireless APK link over USB","final":true}\n' }
+    return { value: { code: 0, signal: null } }
+  })
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', () => ({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({
+        cards: [
+          makeCardJson({
+            claim: 'Builds install over USB cable from this Mac.',
+            counterClaim: 'Builds install via wireless download link.',
+            fingerprint: 'usb vs wireless apk',
+            ifOther: 'host apk over local wifi instead of adb',
+          }),
+        ],
+      }),
+    },
+  }))
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  const dictateBtn = await ui.find({ key: 'dictate-note' })
+  expect(dictateBtn).toBeDefined()
+
+  await ui.press({ key: 'dictate-note' })
+  await clock.settle()
+
+  expect(compiledArgvs).toHaveLength(1)
+  expect(compiledArgvs[0][0]).toBe('/usr/bin/swiftc')
+  expect(spawnedArgv).toEqual(['/plugin-data/dictate-macos-v1'])
+
+  const noteField: any = await ui.find({ type: 'Input' })
+  expect(noteField.props?.value).toBe('Prefer wireless APK link over USB')
+
+  // Answering carries the dictated note straight into the ledger
+  await clock.advance(400)
+  await ui.press({ key: 'pick-idk' })
+  await ui.unmount()
+
+  const ledger = await $.tool.call({
+    tool: 'mcp__assumption-pulse__check_assumptions',
+    scope: 'notable',
+  })
+  expect(ledger.result).toContain('Prefer wireless APK link over USB')
+})

@@ -2,20 +2,7 @@
 
 A Claude Code Mod for **Claude Desktop (Code tab)**, **Claude Code CLI**, and **VS Code** that keeps you in sync while Claude works—surfacing the **hidden assumptions** underneath what the agent is doing as quick side-pane cards, without blocking or micromanaging the run.
 
-```text
-Queue (3)   Log (8)
-
-‹ 1 of 3 ›
-You'll install builds on your phone over USB from this Mac.
-Installed adb and platform-tools for USB deployment
-
-[ Agree (a) ]  [ Disagree (b) ]
-[ Mixed (d) ]  [ Don't know (k) ]
-
-Note: [ Optional note — sent with your answer          ]
-
-Unclear   Skip
-```
+![Assumption Pulse side pane docked beside an active Claude Code session](assets/screen-workspace.png)
 
 - **Zero friction:** Answering is optional. Claude never pauses waiting for you.
 - **Passive feedback:** Silent agreements stay out of Claude's way. Only divergences, `Mixed`, `Don't know`, `Unclear`, notes, or edits send a brief one-time whisper to Claude at the next tool boundary.
@@ -74,12 +61,21 @@ claude --plugin-dir ./assumption-pulse
 | **Don't know** | `k` | Undecided or unsure—don't silently assume | Yes (once) |
 | **Unclear** | — | Wording needs clarification | Yes (once) |
 | **Note** *(always open)* | — | Multi-line note box right on the card; anything typed or dictated here is sent automatically with whichever answer you click | Yes (once) |
+| **Dictate** *(macOS)* | — | Streams live on-device voice transcription (`SFSpeechRecognizer`) straight into the Note box; click again or press an answer to stop | Yes (via Note) |
 | **Skip** | — | Moves the card to **Log** (can be **Restore**d later) | No |
 | **Undo** | — | Reverts the last answer and puts the card back on screen | — |
 | **Log → Edit** | — | Change your stance or note on any answered card | Yes (re-arms whisper if changed) |
 | **You choose** *(decision cards)* | — | Delegate a branch choice back to Claude | No |
 
-*Tip: On macOS, because **Note** captures keyboard focus automatically, you can use macOS Dictation directly inside the note box.*
+*Note on macOS Dictation: The first click on **Dictate** compiles the bundled native Swift helper once (~2s) and requests macOS Microphone & Speech Recognition permission. Everything runs on-device with zero external installs or API keys.*
+
+### Reviewing & Editing Past Answers
+
+Switch to the **Log** tab anytime to inspect what Claude assumed, **Edit** a previous stance or note (re-arming the whisper to Claude if changed), or **Restore** a skipped card back to the queue:
+
+<p align="center">
+  <img src="assets/screen-log-edit.png" alt="Assumption Pulse Log tab with inline editing and Restore" width="420" />
+</p>
 
 ---
 
