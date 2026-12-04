@@ -58,10 +58,12 @@ function setupBaseStubs(
   const clock = mock.clock(on, { now: 100_000 })
   const store = initialStore
   const openCalls: any[] = []
+  const focusCalls: any[] = []
 
   on('session.start', () => ({ cwd: '/work' }))
   on('classic.SessionStart', () => ({}))
   on('session.id', () => ({ value: sessionIdRef.value }))
+  on('session.model', () => ({ value: 'claude-sonnet-4-6' }))
   on('command.register', () => ({ value: undefined }))
   on('tool.register', () => ({
     value: { tool: 'mcp__assumption-pulse__check_assumptions' },
@@ -83,11 +85,15 @@ function setupBaseStubs(
     openCalls.push(e)
     return { value: { isPlaced: openPlaced } }
   })
+  on('ui.focus', { plugin: '*' }, (_$: any, e: any) => {
+    focusCalls.push(e)
+    return {}
+  })
   on('ui.panes', () => ({ value: openPlaced ? [{ id: 'assumption-pulse' }] : [] }))
   on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('prompt.submit', (_$: any, e: any) => ({ text: e.text, context: e.context }))
-  return { clock, store, openCalls }
+  return { clock, store, openCalls, focusCalls }
 }
 
 function makeDecisionJson(overrides: Record<string, any> = {}) {
@@ -399,18 +405,18 @@ test('PRD slot placement prevents agentLeaning from camping in the same slot 3x 
 })
 
 test('queue cap, staleness expiry, rotateJsonl newline boundary, and ledger scopes', () => {
-  const base = [1, 2, 3, 4].map((n) => ({ id: `c-${n}`, createdTurn: 1, createdStep: n }))
+  const base = [1, 2, 3, 4, 5].map((n) => ({ id: `c-${n}`, createdTurn: 1, createdStep: n }))
   const { kept, dropped } = enqueueCards(
     base,
-    [{ id: 'c-5', createdTurn: 2, createdStep: 5 }],
+    [{ id: 'c-6', createdTurn: 2, createdStep: 6 }],
     MAX_QUEUE_SIZE,
   )
-  expect(kept.map((c) => c.id)).toEqual(['c-2', 'c-3', 'c-4', 'c-5'])
+  expect(kept.map((c) => c.id)).toEqual(['c-2', 'c-3', 'c-4', 'c-5', 'c-6'])
   expect(dropped.map((c) => c.id)).toEqual(['c-1'])
 
   const pruned = pruneStaleCards(kept, { currentTurn: 4, currentStep: 6 })
-  expect(pruned.expired.map((c) => c.id)).toEqual(['c-2', 'c-3', 'c-4'])
-  expect(pruned.kept.map((c) => c.id)).toEqual(['c-5'])
+  expect(pruned.expired.map((c) => c.id)).toEqual(['c-2', 'c-3', 'c-4', 'c-5'])
+  expect(pruned.kept.map((c) => c.id)).toEqual(['c-6'])
 
   // rotateJsonl never leaves a partial JSON line at the start
   const lines = Array.from({ length: 20 }, (_, i) => JSON.stringify({ idx: i, pad: 'xxxxxxxxxx' }) + '\n').join('')
@@ -537,7 +543,7 @@ test('end-to-end: subagents ignored, Option D whisper consumed once, check_assum
   expect(await ui.find({ key: 'pick-a' })).toBeDefined()
   await ui.press({ key: 'pick-depends' })
   await clock.advance(400)
-  expect(await ui.find({ type: 'Text', text: /Last: Mixed · agent assumed:/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Answered "Mixed"/ })).toBeDefined()
   await ui.unmount()
 
   // Subagent tool call must NOT consume the main agent's whisper
@@ -556,8 +562,8 @@ test('end-to-end: subagents ignored, Option D whisper consumed once, check_assum
   expect(afterPullRes.context).toBeUndefined()
 })
 
-test('Note on card 2 after answering card 1 attaches to card 2 (not card 1) and preserves draft across redraw', async ($, on) => {
-  const { clock } = setupBaseStubs(on)
+test('Note on card 2 after answering card 1 attaches to card 2 (not card 1), captures focus, and carries into stance', async ($, on) => {
+  const { clock, openCalls } = setupBaseStubs(on)
   on('tool.call', () => ({ result: 'ok' }))
 
   on('model.fork', () => ({
@@ -591,13 +597,28 @@ test('Note on card 2 after answering card 1 attaches to card 2 (not card 1) and 
   await ui.press({ key: 'pick-a' })
   await clock.advance(400)
 
-  // Now Card Two is visible; press Note, type partial draft, survive a redraw, then submit
+  // Now Card Two is visible; press Note -> requests pane focus and renders a multiline autoFocus Input
   expect(await ui.find({ type: 'Text', text: /Card Two/ })).toBeDefined()
+  const opensBeforeNote = openCalls.length
   await ui.press({ key: 'add-note' })
+  expect(openCalls.length).toBeGreaterThan(opensBeforeNote)
+  expect(openCalls[openCalls.length - 1].focus).toBe(true)
+  const noteField: any = await ui.find({ key: 'note-input' })
+  expect(noteField).toBeDefined()
+  expect(noteField.props?.rows).toBeGreaterThanOrEqual(4)
+  expect(noteField.props?.autoFocus).toBe(true)
+
   await ui.input({ key: 'note-input', text: 'partial draft', kind: 'change' })
   // Trigger a redraw via turn.start
   await $.turn.start({ turnId: 't-redraw' })
+  // Submitting a note saves it onto Card Two and keeps Card Two visible for stance selection
   await ui.input({ key: 'note-input', text: 'only for card two' })
+  expect(await ui.find({ type: 'Text', text: /Note: only for card two/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Card Two/ })).toBeDefined()
+
+  // Picking a stance carries the saved pendingNote into the ledger
+  await clock.advance(400)
+  await ui.press({ key: 'pick-idk' })
   await ui.unmount()
 
   // Verify Card Two got the note and Card One did NOT
@@ -607,6 +628,7 @@ test('Note on card 2 after answering card 1 attaches to card 2 (not card 1) and 
   })
   expect(ledger.result).toContain('Card Two')
   expect(ledger.result).toContain('only for card two')
+  expect(ledger.result).toContain("Don't know")
   expect(ledger.result).not.toMatch(/Card One[\s\S]*only for card two/)
 })
 
@@ -786,7 +808,7 @@ test('Undo reverts answer latency and alignedStreak; /assumptions clear clears u
   await ui2.unmount()
 })
 
-test('full queue keeps probing: oldest card is pushed to the Log, restorable; navigation and Skip work', async ($, on) => {
+test('full queue overflow pushes oldest card to the Log, restorable; navigation and Skip work', async ($, on) => {
   const { clock } = setupBaseStubs(on)
   let forkCalls = 0
 
@@ -794,38 +816,61 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
   on('model.fork', () => {
     forkCalls += 1
     const words = [
-      ['Alpha', 'Bravo'],
-      ['Charlie', 'Delta'],
-    ][forkCalls - 1]
-    if (words) {
-      return {
-        value: {
-          isAnswered: true,
-          text: JSON.stringify({
-          cards: words.map((w) =>
-            makeCardJson({
-              claim: w,
-              counterClaim: `${w} rival`,
-              fingerprint: `${w} ${w}x ${w}y`,
-              ifOther: `${w}1 ${w}2 ${w}3`,
-            }),
-          ),
-          }),
+      [
+        {
+          claim: 'Alpha caches build artifacts in local workspace.',
+          counterClaim: 'Alpha compiles every crate from clean checkout.',
+          fp: 'alpha build cache',
+          io: 'configure alpha cargo cache',
         },
-      }
-    }
+        {
+          claim: 'Bravo sends push notifications via Firebase.',
+          counterClaim: 'Bravo polls inbox endpoints without push.',
+          fp: 'bravo push delivery',
+          io: 'wire bravo notification polling',
+        },
+      ],
+      [
+        {
+          claim: 'Charlie stores workout history inside SQLite.',
+          counterClaim: 'Charlie syncs workout sessions directly to cloud.',
+          fp: 'charlie workout storage',
+          io: 'switch charlie backend to cloud sync',
+        },
+        {
+          claim: 'Delta renders charts using canvas layers.',
+          counterClaim: 'Delta renders charts using inline SVG paths.',
+          fp: 'delta chart renderer',
+          io: 'rewrite delta plotting with svg',
+        },
+      ],
+      [
+        {
+          claim: 'Echo exports analytics snapshots weekly.',
+          counterClaim: 'Echo streams analytics metrics continuously.',
+          fp: 'echo telemetry cadence',
+          io: 'add echo streaming analytics',
+        },
+        {
+          claim: 'Foxtrot targets Android tablets exclusively.',
+          counterClaim: 'Foxtrot targets compact portrait phones first.',
+          fp: 'foxtrot form factor',
+          io: 'redesign foxtrot screens for phones',
+        },
+      ],
+    ][forkCalls - 1]
     return {
       value: {
         isAnswered: true,
         text: JSON.stringify({
-          cards: [
+          cards: (words ?? []).map((w) =>
             makeCardJson({
-              claim: 'Echo stays silent.',
-              counterClaim: 'Echo logs verbosely.',
-              fingerprint: 'echo logging verbosity',
-              ifOther: 'silence echo output completely',
+              claim: w.claim,
+              counterClaim: w.counterClaim,
+              fingerprint: w.fp,
+              ifOther: w.io,
             }),
-          ],
+          ),
         }),
       },
     }
@@ -836,25 +881,20 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
   await clock.settle()
   await $.command.run({ command: 'assumptions', args: 'probe' })
   await clock.settle()
-  expect(forkCalls).toBe(2)
-
-  // Cards do not expire with time or tool steps; a full queue still probes.
-  await clock.advance(30_000)
-  for (let i = 0; i < 17; i += 1) {
-    await $.tool.call({ tool: 'Read', file_path: `src/f${i}.ts` })
-  }
+  // Manual probe on a 4-card queue adds 2 more (6 total > MAX_QUEUE_SIZE 5) -> pushes oldest (Alpha) to Log
+  await $.command.run({ command: 'assumptions', args: 'probe' })
   await clock.settle()
-  expect(forkCalls).toBeGreaterThanOrEqual(3)
+  expect(forkCalls).toBe(3)
 
   const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
-  // Oldest (Alpha) was pushed out; Bravo is now first.
+  // Oldest (Alpha) was pushed out; Bravo is now first of 5.
   expect(await ui.find({ type: 'Text', text: /^Bravo/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /1 of 4/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /1 of 5/ })).toBeDefined()
 
   // Navigate forward and back
   await ui.press({ key: 'nav-next' })
   expect(await ui.find({ type: 'Text', text: /^Charlie/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /2 of 4/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /2 of 5/ })).toBeDefined()
   await ui.press({ key: 'nav-prev' })
   expect(await ui.find({ type: 'Text', text: /^Bravo/ })).toBeDefined()
 
@@ -865,7 +905,8 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
 
   // Both the pushed-out and the skipped card sit in the Log with Restore
   await ui.press({ key: 'tab-log' })
-  expect(await ui.find({ type: 'Text', text: /Alpha.*\(pushed out\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Alpha/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Pushed out/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /Bravo/ })).toBeDefined()
   const restores = await ui.findAll({ type: 'Button', text: 'Restore' })
   expect(restores).toHaveLength(2)
@@ -873,7 +914,7 @@ test('full queue keeps probing: oldest card is pushed to the Log, restorable; na
   // Restore puts the card back in front of the queue, on screen
   await ui.press({ key: (restores[0] as any).key })
   expect(await ui.find({ type: 'Text', text: /^Bravo/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /1 of 4/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /1 of 5/ })).toBeDefined()
 
   await ui.unmount()
 })
@@ -1130,21 +1171,235 @@ test('continuous flow: active-turn heartbeat keeps cards flowing during long thi
   expect(forkCalls).toBe(0)
 
   // Start a turn where agent thinks / runs subagents without main-thread tool calls
+  // Immediate turn-start fill + 4s heartbeat / 6s cooldown rapidly fills queue up to target 4
   await $.turn.start({ turnId: 't-long' })
   await clock.advance(15_000)
-  expect(forkCalls).toBe(1)
+  expect(forkCalls).toBeGreaterThanOrEqual(2)
+  const beforeAnswer = forkCalls
 
-  // Answering the only pending card during an active turn triggers a refill after 8s cooldown
+  // Answering a card during an active turn keeps refilling
   await clock.advance(9_000)
   const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
   await ui.press({ key: 'pick-a' })
   await ui.unmount()
-  await clock.settle()
-  expect(forkCalls).toBe(2)
+  await clock.advance(3_000)
+  expect(forkCalls).toBeGreaterThan(beforeAnswer)
 
   // End the turn -> heartbeat stops probing when idle
   await $.turn.complete({ turnId: 't-long', reason: 'answer', answer: 'done', durationMs: 25_000, isAborted: false })
   const countAfterComplete = forkCalls
   await clock.advance(60_000)
   expect(forkCalls).toBe(countAfterComplete)
+})
+
+test('long-running tool call (5+ minutes): heartbeat keeps probing past idle limit while tool is executing', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  let forkCalls = 0
+  let finishTool: ((v: any) => void) | null = null
+
+  on('tool.call', () => {
+    return new Promise((resolve) => {
+      finishTool = resolve
+    })
+  })
+  const distinctCards = [
+    {
+      claim: 'CI runners cache cargo artifacts between workflow invocations.',
+      counterClaim: 'CI runners compile every workspace crate cold from scratch.',
+      fingerprint: 'cargo cache ci',
+      ifOther: 'add rustc sccache layer to pipeline',
+    },
+    {
+      claim: 'Database migrations execute automatically during rolling deploys.',
+      counterClaim: 'Operators apply database schema scripts manually before deploy.',
+      fingerprint: 'schema rollout automation',
+      ifOther: 'separate sql migration step from server boot',
+    },
+    {
+      claim: 'Mobile builds install over USB cable directly from this laptop.',
+      counterClaim: 'Mobile builds distribute via wireless OTA download link.',
+      fingerprint: 'phone build delivery',
+      ifOther: 'configure wireless apk hosting instead of adb',
+    },
+    {
+      claim: 'Analytics events tolerate five minutes of batching delay.',
+      counterClaim: 'Dashboards require sub-second streaming telemetry updates.',
+      fingerprint: 'telemetry latency budget',
+      ifOther: 'switch collector to websocket streaming',
+    },
+    {
+      claim: 'Staging shares the same object storage bucket prefix as dev.',
+      counterClaim: 'Staging isolates uploads in its own dedicated cloud bucket.',
+      fingerprint: 'storage bucket isolation',
+      ifOther: 'parameterize bucket env var per environment',
+    },
+  ]
+  on('model.fork', () => {
+    forkCalls += 1
+    const spec = distinctCards[(forkCalls - 1) % distinctCards.length]
+    return {
+      value: {
+        isAnswered: true,
+        text: JSON.stringify({
+          cards: [makeCardJson(spec)],
+        }),
+      },
+    }
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.turn.start({ turnId: 't-build' })
+
+  // Start a long-running Bash tool call that won't resolve for 5 minutes
+  const longToolPromise = $.tool.call({ tool: 'Bash', command: 'cargo test --workspace' })
+  for (let i = 0; i < 10 && !finishTool; i += 1) await Promise.resolve()
+  expect(finishTool).not.toBeNull()
+
+  // Advance 4 minutes (past the old 3-minute idle guard!) while tool is still running
+  await clock.advance(240_000)
+  // Heartbeat filled the queue to HEARTBEAT_TARGET_PENDING (4)
+  expect(forkCalls).toBe(4)
+
+  // User answers with "Don't know" + A + B while the Bash command is STILL running -> keeps refilling
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  await ui.press({ key: 'pick-idk' })
+  expect(await ui.find({ type: 'Text', text: /Answered "Don't know"/ })).toBeDefined()
+  await clock.advance(1000)
+  await ui.press({ key: 'pick-b' })
+  await clock.advance(1000)
+  await ui.press({ key: 'pick-a' })
+  await ui.unmount()
+
+  // Advance another 15s while tool is STILL running -> heartbeat/refill keeps producing cards past 4+ min
+  await clock.advance(15_000)
+  expect(forkCalls).toBeGreaterThanOrEqual(5)
+
+  // Verify "Don't know" triggers a clear Option D whisper when the tool finishes
+  finishTool!({ result: 'all tests passed' })
+  const toolRes = await longToolPromise
+  expect(Array.isArray(toolRes.context)).toBe(true)
+  expect(toolRes.context[0]).toMatch(/don't know/i)
+  await $.turn.complete({ turnId: 't-build', reason: 'answer', answer: 'done', durationMs: 260_000, isAborted: false })
+  await clock.settle()
+  const countAtEnd = forkCalls
+  await clock.advance(60_000)
+  expect(forkCalls).toBe(countAtEnd)
+})
+
+test('editing an answered card in the Log updates stance, note, divergence count, and re-arms Option D whisper', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', () => ({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({
+        cards: [
+          makeCardJson({
+            claim: 'Your sets are mostly free weights and plain machines.',
+            counterClaim: 'Your workouts rely on smart connected equipment.',
+            agentBets: 'claim',
+            fingerprint: 'free weights vs smart machines',
+            ifOther: 'add bluetooth gym machine sync',
+          }),
+        ],
+      }),
+    },
+  }))
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  // Align with the agent's assumption regardless of 50/50 polarity flip (so initial answer is NOT divergent)
+  const showingClaim = (await ui.find({ type: 'Text', text: /free weights/ })) !== undefined
+  await ui.press({ key: showingClaim ? 'pick-a' : 'pick-b' })
+  await clock.advance(400)
+  const beforeEditTool = await $.tool.call({ tool: 'Read', file_path: 'src/gym.ts' })
+  expect(beforeEditTool.context).toBeUndefined()
+
+  // Open Log tab, click Edit on the answered card, add a note and flip stance to the divergent side
+  await ui.press({ key: 'tab-log' })
+  const editBtns = await ui.findAll({ type: 'Button', text: 'Edit' })
+  expect(editBtns).toHaveLength(1)
+  await ui.press({ key: (editBtns[0] as any).key })
+
+  const noteInput: any = await ui.find({ type: 'Input' })
+  expect(noteInput).toBeDefined()
+  await ui.input({ key: noteInput.key, text: 'Actually I use cable stacks too', kind: 'change' })
+
+  const flipLabel = showingClaim ? 'Disagree' : 'Agree'
+  const flipBtn: any = await ui.find({ type: 'Button', text: flipLabel })
+  expect(flipBtn).toBeDefined()
+  await ui.press({ key: flipBtn.key })
+
+  // Log now reflects the updated stance and note
+  expect(await ui.find({ type: 'Text', text: showingClaim ? /Disagreed/ : /Agreed/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Note: Actually I use cable stacks too/ })).toBeDefined()
+  await ui.unmount()
+
+  // Stats reflect the newly diverged answer
+  const statsRes = await $.command.run({ command: 'assumptions', args: 'stats' })
+  expect(statsRes.text).toContain('1/1')
+
+  // Option D whisper is re-armed and delivered on the next tool call
+  const afterEditTool = await $.tool.call({ tool: 'Read', file_path: 'src/gym.ts' })
+  expect(Array.isArray(afterEditTool.context)).toBe(true)
+  expect(afterEditTool.context[0]).toContain('Actually I use cable stacks too')
+})
+
+test('first-turn nothing-to-fork falls back to $.model.complete, stops when idle, and preserves unsaved note draft on stance press', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  let completeCalls = 0
+
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', () => ({
+    value: { isAnswered: false, reason: 'nothing-to-fork' },
+  }))
+  on('model.complete', () => {
+    completeCalls += 1
+    return {
+      value: {
+        isAnswered: true,
+        text: JSON.stringify({
+          cards: [
+            makeCardJson({
+              claim: 'Offline mode matters during gym sessions with weak signal.',
+              counterClaim: 'Gym sessions always have reliable cellular or Wi-Fi.',
+              fingerprint: 'gym offline signal',
+              ifOther: 'store workout sets locally before syncing',
+            }),
+          ],
+        }),
+      },
+    }
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.prompt.submit({ text: 'Build me an Android gym workout tracker app' })
+  await $.turn.start({ turnId: 't-first' })
+  await clock.settle()
+
+  expect(completeCalls).toBe(1)
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Offline mode matters|Gym sessions always/ })).toBeDefined()
+
+  // Typing in Note and pressing a stance button directly (without hitting Enter) still saves the note
+  await ui.press({ key: 'add-note' })
+  await ui.input({ key: 'note-input', text: 'Basement gym has zero bars', kind: 'change' })
+  await clock.advance(400)
+  await ui.press({ key: 'pick-depends' })
+  await ui.unmount()
+
+  const ledger = await $.tool.call({
+    tool: 'mcp__assumption-pulse__check_assumptions',
+    scope: 'notable',
+  })
+  expect(ledger.result).toContain('Basement gym has zero bars')
+
+  // Once the turn finishes, idle means zero further automatic completes
+  await $.turn.complete({ turnId: 't-first', reason: 'answer', answer: 'done', durationMs: 5_000, isAborted: false })
+  const completesAfterTurn = completeCalls
+  await clock.advance(45_000)
+  expect(completeCalls).toBe(completesAfterTurn)
 })

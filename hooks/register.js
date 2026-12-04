@@ -6,6 +6,7 @@ import {
 import {
   MAX_QUEUE_SIZE,
   buildWhisper,
+  choiceLabel,
   enqueueCards,
   formatLedgerForAgent,
   isBeliefCard,
@@ -18,18 +19,24 @@ import {
 
 const PANE_ID = 'assumption-pulse'
 const TOOL_NAME_FALLBACK = 'mcp__assumption-pulse__check_assumptions'
-const TOOL_FORK_INTERVAL = 3
-const MIN_FORK_COOLDOWN_MS = 15_000
-const REFILL_COOLDOWN_MS = 8_000
-const TURN_COMPLETE_COOLDOWN_MS = 10_000
-const HEARTBEAT_INTERVAL_MS = 15_000
-const HEARTBEAT_TARGET_PENDING = 3
-const ACTIVE_TURN_IDLE_LIMIT_MS = 180_000
+
+// Aggressive continuous-flow tuning ("spam while working", zero burn when idle)
+const TOOL_FORK_INTERVAL = 2
+const HEARTBEAT_INTERVAL_MS = 4_000
+const MIN_FORK_COOLDOWN_MS = 6_000
+const REFILL_COOLDOWN_MS = 2_000
+const HEARTBEAT_TARGET_PENDING = 4
+const MAX_CARDS_PER_FORK = 3
+const EMPTY_BACKOFF_MS = [8_000, 16_000, 30_000]
 const FORK_TIMEOUT_MS = 45_000
 const ANSWER_LOCK_MS = 300
-const MAX_RECENT_EVENTS = 16
-const MAX_COVERED_HISTORY = 40
+const LOG_PAGE_SIZE = 12
+const MAX_RECENT_EVENTS = 18
+const MAX_COVERED_HISTORY = 60
 const MAX_ANSWERED_HISTORY = 100
+const MAX_STORED_SESSIONS = 20
+const MAX_EVAL_BYTES = 1_500_000
+const LEDGER_INDEX_KEY = 'ledger:__index__'
 
 // Skipped / pushed-out cards are an archive: kept until restored or cleared.
 // Only regular answers fall off the history cap.
@@ -40,9 +47,6 @@ function trimAnswered(list) {
   const dropIds = new Set(answers.slice(0, drop).map((c) => c.id))
   return list.filter((c) => !dropIds.has(c.id))
 }
-const MAX_STORED_SESSIONS = 20
-const MAX_EVAL_BYTES = 1_500_000
-const LEDGER_INDEX_KEY = 'ledger:__index__'
 
 // Config (populated from register(on, options))
 let evalLogEnabled = false
@@ -58,26 +62,37 @@ let pending = []
 let answered = []
 let covered = []
 let recentEvents = []
+let currentUserPrompt = ''
 let turnIndex = 0
 let toolStepCount = 0
 let toolsThisTurn = 0
 let turnActive = false
-let lastActivityAt = -Infinity
+let activeSubagentTurns = 0
+let activeToolCalls = 0
 let lastForkAt = -Infinity
 let lastForkStep = 0
 let forkInFlight = false
+let activeForkController = null
+let activeForkWasAuto = false
+let refillWanted = false
+let refillReason = 'heartbeat'
+let nextEligibleTimer = null
+let consecutiveEmptyForks = 0
 let heartbeatTimer = null
+
 let paneOpen = false
 let userDismissedPane = false
 let activeTab = 'queue' // 'queue' | 'log'
+let logLimit = LOG_PAGE_SIZE
 let cursor = 0 // index into pending of the card on screen
 let viewedId = null // id of the card on screen, so it stays put when the queue shifts
-const REVEAL_LABELS = { delegate: 'you choose', skip: 'skipped' }
 let noteMode = false
 let noteTargetId = null
 let noteDraft = ''
+let editingLogId = null
+let editingLogNote = ''
 let lastAnswerAt = -Infinity
-let lastReveal = null
+let lastReceipt = null // { label, cardId }
 let lastUndo = null
 let cardSeq = 0
 
@@ -112,29 +127,66 @@ let stats = {
 let persistChain = Promise.resolve()
 let evalLogChain = Promise.resolve()
 
+function cancelNextEligibleTimer() {
+  if (nextEligibleTimer) {
+    try {
+      nextEligibleTimer.cancel()
+    } catch {
+      // Ignore cancel errors
+    }
+    nextEligibleTimer = null
+  }
+}
+
+function abortActiveAutoFork() {
+  if (activeForkController && activeForkWasAuto) {
+    try {
+      activeForkController.abort()
+    } catch {
+      // Ignore abort errors
+    }
+  }
+  refillWanted = false
+  cancelNextEligibleTimer()
+}
+
+function isAgentWorking() {
+  return turnActive || activeToolCalls > 0 || activeSubagentTurns > 0
+}
+
 function resetSessionState() {
   sessionGeneration += 1
+  abortActiveAutoFork()
+  activeForkController = null
+  activeForkWasAuto = false
   pending = []
   answered = []
   covered = []
   recentEvents = []
+  currentUserPrompt = ''
   turnIndex = 0
   toolStepCount = 0
   toolsThisTurn = 0
   turnActive = false
-  lastActivityAt = -Infinity
+  activeSubagentTurns = 0
+  activeToolCalls = 0
   lastForkAt = -Infinity
   lastForkStep = 0
   forkInFlight = false
+  refillWanted = false
+  consecutiveEmptyForks = 0
   userDismissedPane = false
   activeTab = 'queue'
+  logLimit = LOG_PAGE_SIZE
   cursor = 0
   viewedId = null
   noteMode = false
   noteTargetId = null
   noteDraft = ''
+  editingLogId = null
+  editingLogNote = ''
   lastAnswerAt = -Infinity
-  lastReveal = null
+  lastReceipt = null
   lastUndo = null
   cardSeq = 0
   samplerState = {
@@ -165,15 +217,19 @@ function resetSessionState() {
 
 function summarizeToolEvent(e) {
   const tool = e.tool || 'tool'
-  if (typeof e.file_path === 'string') return `${tool} ${e.file_path}`
-  if (typeof e.path === 'string') return `${tool} ${e.path}`
-  if (typeof e.pattern === 'string') return `${tool} "${e.pattern.slice(0, 36)}"`
-  if (typeof e.command === 'string') return `${tool}: ${e.command.replace(/\s+/g, ' ').slice(0, 48)}`
-  return tool
+  const prefix = e.agentId !== undefined ? '[subagent] ' : ''
+  if (typeof e.file_path === 'string') return `${prefix}${tool} ${e.file_path}`
+  if (typeof e.path === 'string') return `${prefix}${tool} ${e.path}`
+  if (typeof e.pattern === 'string') return `${prefix}${tool} "${e.pattern.slice(0, 36)}"`
+  if (typeof e.command === 'string') return `${prefix}${tool}: ${e.command.replace(/\s+/g, ' ').slice(0, 56)}`
+  if (typeof e.description === 'string') return `${prefix}${tool}: ${e.description.slice(0, 56)}`
+  return `${prefix}${tool}`
 }
 
 function recordEvent(summary) {
   recentEvents = [...recentEvents.slice(-(MAX_RECENT_EVENTS - 1)), summary]
+  // New session evidence resets empty-batch backoff immediately
+  consecutiveEmptyForks = 0
 }
 
 async function resolveSessionId($) {
@@ -184,6 +240,16 @@ async function resolveSessionId($) {
     // Session id unavailable; leave null so we don't collide on a shared key
   }
   return null
+}
+
+async function resolveSessionModel($) {
+  try {
+    const m = await $.session.model()
+    if (typeof m === 'string' && m.trim()) return m.trim()
+  } catch {
+    // Fallback to sonnet when session.model isn't available
+  }
+  return 'sonnet'
 }
 
 async function syncPaneOpenFromHost($) {
@@ -203,7 +269,6 @@ async function writeLedgerNow($, targetSessionId, snapshot) {
     await $.store.set('ledger:' + targetSessionId, snapshot)
     storeDegraded = false
 
-    // Maintain a bounded index of stored sessions to stay well below the 4 MiB $.store cap
     try {
       const rawIndex = await $.store.get(LEDGER_INDEX_KEY)
       const list = Array.isArray(rawIndex) ? rawIndex.filter((x) => typeof x === 'string') : []
@@ -263,7 +328,6 @@ async function loadLedger($) {
   sessionId = resolvedId
 
   if (!sessionId) {
-    // No session id available -> keep in-memory only, never overwrite a shared key
     storeWritable = false
     return
   }
@@ -272,7 +336,6 @@ async function loadLedger($) {
   try {
     saved = await $.store.get('ledger:' + sessionId)
   } catch {
-    // Read failed: disable writes so we cannot clobber an unread valid ledger
     storeWritable = false
     storeDegraded = true
     return
@@ -283,12 +346,8 @@ async function loadLedger($) {
 
   if (saved && typeof saved === 'object') {
     pending = Array.isArray(saved.pending) ? saved.pending : []
-    answered = Array.isArray(saved.answered)
-      ? trimAnswered(saved.answered)
-      : []
-    covered = Array.isArray(saved.covered)
-      ? saved.covered.slice(-MAX_COVERED_HISTORY)
-      : []
+    answered = Array.isArray(saved.answered) ? trimAnswered(saved.answered) : []
+    covered = Array.isArray(saved.covered) ? saved.covered.slice(-MAX_COVERED_HISTORY) : []
     if (saved.samplerState) samplerState = { ...samplerState, ...saved.samplerState }
     if (saved.prdState) prdState = { ...prdState, ...saved.prdState }
     if (saved.stats) stats = { ...stats, ...saved.stats }
@@ -318,7 +377,6 @@ async function writeEvalLineNow($, targetSessionId, entry) {
       try {
         existing = await $.fs.read(logPath)
       } catch {
-        // Never overwrite an existing log file after a failed read
         return
       }
     }
@@ -370,12 +428,54 @@ async function openPaneSafe($, { focus = false } = {}) {
   }
 }
 
-async function touchActivity($) {
+async function focusElementSafe($, key) {
+  await openPaneSafe($, { focus: true })
   try {
-    lastActivityAt = await $.clock.now()
+    await $.ui.focus({ requestId: PANE_ID, key })
   } catch {
-    lastActivityAt = Date.now()
+    // Ignore when host or test harness does not expose ui.focus
   }
+}
+
+function effectiveCooldownMs(reason) {
+  const base = reason === 'refill' ? REFILL_COOLDOWN_MS : MIN_FORK_COOLDOWN_MS
+  if (consecutiveEmptyForks <= 0) return base
+  const idx = Math.min(EMPTY_BACKOFF_MS.length - 1, consecutiveEmptyForks - 1)
+  return Math.max(base, EMPTY_BACKOFF_MS[idx])
+}
+
+function scheduleNextEligible($, delayMs, reason) {
+  cancelNextEligibleTimer()
+  const gen = sessionGeneration
+  try {
+    nextEligibleTimer = $.clock.after(Math.max(0, delayMs), async () => {
+      nextEligibleTimer = null
+      if (gen !== sessionGeneration) return
+      if (!refillWanted) return
+      if (!isAgentWorking() || userDismissedPane) {
+        refillWanted = false
+        return
+      }
+      if (pending.length >= HEARTBEAT_TARGET_PENDING) {
+        refillWanted = false
+        return
+      }
+      const nextReason = refillReason || reason
+      refillWanted = false
+      await runFork($, nextReason)
+    })
+  } catch {
+    // Fallback if clock unavailable
+  }
+}
+
+function requestAutoFill($, reason) {
+  if (!isAgentWorking() || userDismissedPane) return
+  if (pending.length >= HEARTBEAT_TARGET_PENDING) return
+  refillWanted = true
+  refillReason = reason
+  if (forkInFlight) return
+  scheduleFork($, reason)
 }
 
 function startHeartbeat($) {
@@ -390,20 +490,10 @@ function startHeartbeat($) {
   try {
     heartbeatTimer = $.clock.every(HEARTBEAT_INTERVAL_MS, async () => {
       try {
-        if (!turnActive || userDismissedPane || forkInFlight) return
+        if (!isAgentWorking() || userDismissedPane || forkInFlight) return
         if (pending.length >= HEARTBEAT_TARGET_PENDING) return
-        let now = 0
-        try {
-          now = await $.clock.now()
-        } catch {
-          now = Date.now()
-        }
-        // Safety guard: stop pulsing if no session activity for 3+ minutes
-        if (lastActivityAt !== -Infinity && now - lastActivityAt > ACTIVE_TURN_IDLE_LIMIT_MS) {
-          turnActive = false
-          return
-        }
-        await runFork($, 'heartbeat')
+        const reason = activeToolCalls > 0 ? 'long-tool-heartbeat' : 'heartbeat'
+        await runFork($, reason)
       } catch {
         // Never break session from heartbeat
       }
@@ -415,14 +505,24 @@ function startHeartbeat($) {
 
 async function runFork($, reason, { force = false } = {}) {
   // Reserve synchronously BEFORE any await so overlapping probes cannot both run
-  if (forkInFlight) return
+  if (forkInFlight) {
+    if (!force && isAgentWorking() && !userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
+      refillWanted = true
+      refillReason = reason
+    }
+    return
+  }
   const gen = sessionGeneration
 
-  // Cards never expire on a timer. A full queue keeps probing on explicit/step triggers;
-  // the oldest card is pushed into the Log archive (restorable) to make room.
+  if (!force && (userDismissedPane || !isAgentWorking() || pending.length >= HEARTBEAT_TARGET_PENDING)) {
+    return
+  }
+
   forkInFlight = true
+  activeForkWasAuto = !force
   let now = 0
   let abortTimer = null
+  let ac = null
   try {
     try {
       now = await $.clock.now()
@@ -431,15 +531,19 @@ async function runFork($, reason, { force = false } = {}) {
     }
 
     if (gen !== sessionGeneration) return
+    if (!force && userDismissedPane) return
 
-    const minCooldown =
-      reason === 'refill'
-        ? REFILL_COOLDOWN_MS
-        : reason === 'turn-complete'
-          ? TURN_COMPLETE_COOLDOWN_MS
-          : MIN_FORK_COOLDOWN_MS
-    if (!force && now - lastForkAt < minCooldown) return
+    const minCooldown = effectiveCooldownMs(reason)
+    if (!force && now - lastForkAt < minCooldown) {
+      const waitMs = minCooldown - (now - lastForkAt)
+      refillWanted = true
+      refillReason = reason
+      scheduleNextEligible($, waitMs, reason)
+      return
+    }
 
+    cancelNextEligibleTimer()
+    refillWanted = false
     lastForkAt = now
     lastForkStep = toolStepCount
     $.ui.invalidate('ui.render')
@@ -448,6 +552,9 @@ async function runFork($, reason, { force = false } = {}) {
     const sampled = sampleCandidateLenses(samplerState, { count: 3, highTension })
     const nextSamplerState = sampled.nextState
     const allowDecision = shouldAllowDecision(prdState)
+    const desiredCount = force
+      ? MAX_CARDS_PER_FORK
+      : Math.max(1, Math.min(MAX_CARDS_PER_FORK, HEARTBEAT_TARGET_PENDING - pending.length))
 
     const prompt = buildForkPrompt({
       recentEvents,
@@ -457,11 +564,12 @@ async function runFork($, reason, { force = false } = {}) {
       allowDecision,
       highTension,
       pendingCount: pending.length,
+      desiredCount,
       reason,
     })
 
-    // Guard against hung API calls jamming forkInFlight forever
-    const ac = new AbortController()
+    ac = new AbortController()
+    activeForkController = ac
     try {
       abortTimer = $.clock.after(FORK_TIMEOUT_MS, () => {
         try {
@@ -474,7 +582,46 @@ async function runFork($, reason, { force = false } = {}) {
       abortTimer = null
     }
 
-    const reply = await $.model.fork({ prompt }, { signal: ac.signal })
+    let reply = await $.model.fork({ prompt }, { signal: ac.signal })
+    let usedFallbackComplete = false
+
+    // First-turn fallback: $.model.fork returns 'nothing-to-fork' before turn 1 completes.
+    // Fall back to $.model.complete on the session's own model so cards pop immediately on turn 1.
+    if (
+      reply &&
+      reply.reason === 'nothing-to-fork' &&
+      gen === sessionGeneration &&
+      !ac.signal.aborted &&
+      (currentUserPrompt || recentEvents.length > 0)
+    ) {
+      try {
+        const model = await resolveSessionModel($)
+        const fallbackPrompt = buildForkPrompt({
+          recentEvents,
+          coveredItems: covered,
+          suggestedLenses: sampled.lenses,
+          altitude: sampled.altitude,
+          allowDecision,
+          highTension,
+          pendingCount: pending.length,
+          desiredCount,
+          currentUserPrompt,
+          isStandaloneFallback: true,
+          reason,
+        })
+        const completeReply = await $.model.complete(
+          { model, prompt: fallbackPrompt, maxTokens: 900 },
+          { signal: ac.signal },
+        )
+        if (completeReply) {
+          reply = completeReply
+          usedFallbackComplete = true
+        }
+      } catch {
+        // If $.model.complete is unavailable/stubbed-off, keep original nothing-to-fork
+      }
+    }
+
     if (abortTimer) {
       try {
         abortTimer.cancel()
@@ -484,8 +631,9 @@ async function runFork($, reason, { force = false } = {}) {
       abortTimer = null
     }
 
-    // Discard completely if the session switched (/clear, /resume, /branch) while in flight
+    // Discard late results if session switched, user dismissed pane, or auto probe was superseded by idle
     if (gen !== sessionGeneration) return
+    if (!force && (userDismissedPane || ac.signal.aborted)) return
 
     if (reply && reply.reason === 'nothing-to-fork') {
       return
@@ -504,6 +652,7 @@ async function runFork($, reason, { force = false } = {}) {
       fallbackLens: sampled.lenses[0],
       fallbackAltitude: sampled.altitude,
       allowDecision,
+      maxCards: desiredCount,
     })
 
     const existingForDedupe = [...covered, ...pending]
@@ -518,8 +667,16 @@ async function runFork($, reason, { force = false } = {}) {
     }
 
     if (gen !== sessionGeneration) return
+    if (!force && userDismissedPane) return
+
+    // On automatic fills, only commit into available queue slots so we NEVER evict the card
+    // the user is currently reading or annotating.
+    const availableSlots = force
+      ? MAX_CARDS_PER_FORK
+      : Math.max(0, MAX_QUEUE_SIZE - pending.length)
 
     for (const cand of parsed) {
+      if (fresh.length >= availableSlots) break
       if (isDuplicateCard(cand, [...existingForDedupe, ...fresh])) continue
       const placed = placeCardSlots(cand, nextPrd)
       nextPrd = placed.nextPrdState
@@ -537,7 +694,9 @@ async function runFork($, reason, { force = false } = {}) {
 
     if (fresh.length === 0) {
       stats.forksEmpty += 1
+      if (!force) consecutiveEmptyForks += 1
     } else {
+      consecutiveEmptyForks = 0
       const enqueued = enqueueCards(pending, fresh, MAX_QUEUE_SIZE)
       archiveCards(enqueued.dropped, stampedAt)
       stats.cardsShown += fresh.length
@@ -564,6 +723,7 @@ async function runFork($, reason, { force = false } = {}) {
       kind: 'fork',
       at: stampedAt,
       reason,
+      usedFallbackComplete,
       highTension,
       lenses: sampled.lenses.map((l) => l.id),
       isAnswered: Boolean(reply?.isAnswered),
@@ -592,9 +752,19 @@ async function runFork($, reason, { force = false } = {}) {
         // Ignore cancel errors
       }
     }
+    if (activeForkController === ac) {
+      activeForkController = null
+      activeForkWasAuto = false
+    }
     if (gen === sessionGeneration) {
       forkInFlight = false
       $.ui.invalidate('ui.render')
+
+      // Coalesced recheck: if demand remains while working, schedule next eligible fill
+      if (refillWanted && isAgentWorking() && !userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
+        const nextReason = refillReason || 'refill'
+        scheduleNextEligible($, effectiveCooldownMs(nextReason), nextReason)
+      }
     }
   }
 }
@@ -628,7 +798,6 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   if (gen !== sessionGeneration) return false
   if (now - lastAnswerAt < ANSWER_LOCK_MS) return false
 
-  // Re-verify the exact card id is still in pending after the await
   const idx = pending.findIndex((c) => c.id === cardId)
   if (idx === -1) return false
 
@@ -637,9 +806,21 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   pending = [...pending.slice(0, idx), ...pending.slice(idx + 1)]
 
   const answerMs = Math.max(0, now - (card.createdAt ?? now))
-  const cleanNote = typeof noteText === 'string' ? noteText.trim() : ''
+  // Carry forward any pendingNote or in-progress noteDraft on this card before answering
+  const draftForCard = noteMode && noteTargetId === cardId ? noteDraft : ''
+  const cleanNote = (
+    typeof noteText === 'string' && noteText.trim()
+      ? noteText
+      : typeof draftForCard === 'string' && draftForCard.trim()
+        ? draftForCard
+        : typeof card.pendingNote === 'string'
+          ? card.pendingNote
+          : ''
+  ).trim()
+
+  const { pendingNote: _discardPendingNote, ...baseCard } = card
   const answeredCard = {
-    ...card,
+    ...baseCard,
     answer: choice,
     answeredAt: now,
     answerMs,
@@ -663,7 +844,7 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   ) {
     prdState = { ...prdState, alignedStreak: prevAlignedStreak + 1 }
   } else if (choice === 'delegate' || choice === 'skip') {
-    // Neither agreement nor divergence: leave the streak alone.
+    // Neutral: leave streak unchanged
   } else {
     prdState = { ...prdState, alignedStreak: 0 }
   }
@@ -674,16 +855,16 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     answerMs,
     diverged,
   }
-  lastReveal = {
-    kind: card.kind ?? 'decision',
-    choice,
-    agentLeaning: card.agentLeaning,
-    title: card.title,
+  lastReceipt = {
+    label: choiceLabel(answeredCard),
+    cardId: card.id,
   }
 
   noteMode = false
   noteTargetId = null
   noteDraft = ''
+  // User activity resets backoff and requests immediate refill if queue <= 3
+  consecutiveEmptyForks = 0
   $.ui.invalidate('ui.render')
 
   await persistLedger($)
@@ -700,9 +881,8 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     hasNote: cleanNote.length > 0,
   })
 
-  // Keep flow alive when user answers down to <= 1 pending card during an active turn
-  if (turnActive && !userDismissedPane && pending.length <= 1) {
-    scheduleFork($, 'refill')
+  if (isAgentWorking() && !userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
+    requestAutoFill($, 'refill')
   }
   return true
 }
@@ -726,7 +906,7 @@ async function handleUndo($) {
 
   putBackInQueue(snapshot.card, snapshot.card.createdAt ?? 0)
 
-  lastReveal = null
+  lastReceipt = null
   noteMode = false
   noteTargetId = null
   noteDraft = ''
@@ -734,7 +914,6 @@ async function handleUndo($) {
   await persistLedger($)
 }
 
-// Cards pushed out of a full queue land in the Log as auto-skipped, restorable.
 function archiveCards(cards, at) {
   if (!cards || cards.length === 0) return
   stats.cardsExpired += cards.length
@@ -746,20 +925,20 @@ function archiveCards(cards, at) {
       autoArchived: true,
       answeredAt: at,
       answerMs: 0,
-      note: '',
+      note: c.pendingNote ?? '',
       whisperConsumed: true,
     })),
   ]
 }
 
-// Put a card at the front of the queue and show it; overflow goes to the archive.
 function putBackInQueue(card, at) {
   const { answer, answeredAt, answerMs, note, whisperConsumed, autoArchived, ...clean } = card
-  const combined = [clean, ...pending.filter((c) => c.id !== clean.id)]
+  const restored = note ? { ...clean, pendingNote: note } : clean
+  const combined = [restored, ...pending.filter((c) => c.id !== restored.id)]
   pending = combined.slice(0, MAX_QUEUE_SIZE)
   archiveCards(combined.slice(MAX_QUEUE_SIZE), at)
   cursor = 0
-  viewedId = clean.id
+  viewedId = restored.id
 }
 
 async function handleRestore($, cardId) {
@@ -790,6 +969,10 @@ async function handleRestore($, cardId) {
   return true
 }
 
+/**
+ * Saving a note on a pending card attaches it to that card and keeps the card on screen
+ * so the note carries through whichever stance (Agree / Disagree / Mixed / Don't know) the user picks.
+ */
 async function handleNoteSubmit($, value) {
   const clean = typeof value === 'string' ? value.trim() : ''
   const targetId = noteTargetId
@@ -797,21 +980,22 @@ async function handleNoteSubmit($, value) {
   noteTargetId = null
   noteDraft = ''
 
-  if (!clean) {
+  if (!targetId) {
     $.ui.invalidate('ui.render')
     return
   }
 
-  // 1. If targeting a pending card, record it via the unified answer transition
-  if (targetId && pending.some((c) => c.id === targetId)) {
-    // Allow immediate note submission right after opening without hitting the 300ms answer lock
-    lastAnswerAt = -Infinity
-    await recordAnswer($, targetId, 'depends', clean)
+  // 1. Pending card: save note onto the card and keep it visible for stance selection
+  const pIdx = pending.findIndex((c) => c.id === targetId)
+  if (pIdx !== -1) {
+    pending = pending.map((c) => (c.id === targetId ? { ...c, pendingNote: clean } : c))
+    $.ui.invalidate('ui.render')
+    await persistLedger($)
     return
   }
 
-  // 2. If targeting an already-answered card (e.g. when queue was empty), attach note to it
-  if (targetId) {
+  // 2. Answered card (if card moved to answered before note saved)
+  if (clean) {
     let updated = false
     answered = answered.map((c) => {
       if (c.id !== targetId) return c
@@ -826,6 +1010,64 @@ async function handleNoteSubmit($, value) {
   }
 
   $.ui.invalidate('ui.render')
+}
+
+async function handleEditAnswer($, cardId, newChoice, newNote) {
+  const gen = sessionGeneration
+  const idxPre = answered.findIndex((c) => c.id === cardId && c.answer !== 'skip')
+  if (idxPre === -1) return false
+
+  let now = 0
+  try {
+    now = await $.clock.now()
+  } catch {
+    now = Date.now()
+  }
+
+  if (gen !== sessionGeneration) return false
+  const idx = answered.findIndex((c) => c.id === cardId && c.answer !== 'skip')
+  if (idx === -1) return false
+
+  const prev = answered[idx]
+  const nextChoice = typeof newChoice === 'string' && newChoice ? newChoice : prev.answer
+  const nextNote = typeof newNote === 'string' ? newNote.trim() : (prev.note ?? '')
+  const changed = nextChoice !== prev.answer || nextNote !== (prev.note ?? '')
+
+  const updatedCard = {
+    ...prev,
+    answer: nextChoice,
+    note: nextNote,
+    editedAt: now,
+    whisperConsumed: changed ? false : prev.whisperConsumed,
+  }
+
+  const wasDivergent = isDivergent(prev)
+  const nowDivergent = isDivergent(updatedCard)
+  if (nowDivergent !== wasDivergent) {
+    stats.cardsDiverged = Math.max(0, stats.cardsDiverged + (nowDivergent ? 1 : -1))
+  }
+
+  answered = [...answered.slice(0, idx), updatedCard, ...answered.slice(idx + 1)]
+  if (lastUndo?.card?.id === cardId) {
+    lastUndo = null
+  }
+  if (lastReceipt?.cardId === cardId) {
+    lastReceipt = { label: choiceLabel(updatedCard), cardId }
+  }
+
+  $.ui.invalidate('ui.render')
+  await persistLedger($)
+  await appendEvalLog($, {
+    kind: 'edit',
+    at: now,
+    cardId: prev.id,
+    prevChoice: prev.answer,
+    choice: nextChoice,
+    agentLeaning: prev.agentLeaning,
+    diverged: nowDivergent,
+    hasNote: nextNote.length > 0,
+  })
+  return true
 }
 
 function formatStatsSummary() {
@@ -861,7 +1103,6 @@ export function register(on, options = {}) {
       immediate: true,
     })
 
-    // Register once at session start and never toggle (preserves prompt cache)
     const reg = await $.tool.register({
       name: 'check_assumptions',
       description:
@@ -874,7 +1115,7 @@ export function register(on, options = {}) {
             type: 'string',
             enum: ['notable', 'all', 'recent'],
             description:
-              'Which reactions to return (default: notable — divergences, depends, unclear, or noted).',
+              'Which reactions to return (default: notable — divergences, mixed, don\'t know, unclear, or noted).',
           },
           limit: {
             type: 'number',
@@ -901,17 +1142,20 @@ export function register(on, options = {}) {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      turnIndex += 1
-      toolsThisTurn = 0
-      turnActive = true
-      await touchActivity($)
+    if (e.agentId !== undefined) {
+      activeSubagentTurns += 1
+      return next(e)
     }
+    turnIndex += 1
+    toolsThisTurn = 0
+    turnActive = true
+    consecutiveEmptyForks = 0
+    // Immediate fill request on turn start so first-turn cards arrive fast
+    requestAutoFill($, 'turn-start')
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
-    // Handle our own passive pull tool and mark returned notable cards consumed
     if (e.tool === registeredToolName || e.tool === TOOL_NAME_FALLBACK) {
       const formatted = formatLedgerForAgent(answered, {
         scope: e.scope ?? 'notable',
@@ -924,25 +1168,38 @@ export function register(on, options = {}) {
     }
 
     // Subagent tool calls don't inflate main counts or steal whispers,
-    // but DO keep lastActivityAt fresh so active-turn heartbeat keeps flowing while subagents run.
+    // but DO track activeToolCalls and feed subagent context so long subagent work stays alive.
     if (e.agentId !== undefined) {
-      const subResult = await next(e)
-      await touchActivity($)
-      return subResult
+      activeToolCalls += 1
+      recordEvent(summarizeToolEvent(e))
+      try {
+        return await next(e)
+      } finally {
+        activeToolCalls = Math.max(0, activeToolCalls - 1)
+      }
     }
 
     // Capture per-call step synchronously BEFORE awaiting next(e)
     const step = ++toolStepCount
     toolsThisTurn += 1
     turnActive = true
+    activeToolCalls += 1
     recordEvent(summarizeToolEvent(e))
 
-    const result = await next(e)
-    await touchActivity($)
-
-    // Step-delta trigger (never misses a beat if an earlier step hit cooldown)
+    // Trigger on tool START (every TOOL_FORK_INTERVAL steps) so even a slow tool starts probing immediately
     if (step - lastForkStep >= TOOL_FORK_INTERVAL) {
-      scheduleFork($, 'tool-interval')
+      requestAutoFill($, 'tool-interval')
+    }
+
+    let result
+    try {
+      result = await next(e)
+    } finally {
+      activeToolCalls = Math.max(0, activeToolCalls - 1)
+    }
+
+    if (step - lastForkStep >= TOOL_FORK_INTERVAL && pending.length < HEARTBEAT_TARGET_PENDING) {
+      requestAutoFill($, 'tool-interval')
     }
 
     // Option D: Deliver consumed-once divergence whisper at next main-agent tool boundary
@@ -961,31 +1218,33 @@ export function register(on, options = {}) {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      turnActive = false
-      if (!e.isAborted) {
-        if (typeof e.answer === 'string' && e.answer.trim()) {
-          recordEvent('Assistant: ' + e.answer.replace(/\s+/g, ' ').slice(0, 72))
-        }
-        if (toolsThisTurn > 0 || (typeof e.answer === 'string' && e.answer.length > 160)) {
-          scheduleFork($, 'turn-complete')
-        }
-      }
+    if (e.agentId !== undefined) {
+      activeSubagentTurns = Math.max(0, activeSubagentTurns - 1)
+      return next(e)
+    }
+    turnActive = false
+    if (!e.isAborted && typeof e.answer === 'string' && e.answer.trim()) {
+      recordEvent('Assistant: ' + e.answer.replace(/\s+/g, ' ').slice(0, 72))
+    }
+    // Idle means stop: cancel pending automatic refills once all work finishes
+    if (!isAgentWorking()) {
+      refillWanted = false
+      cancelNextEligibleTimer()
+      if (e.isAborted) abortActiveAutoFork()
     }
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
-    // Never consume whispers on slash commands or meta prompts
     if (e.command || e.isMeta) {
       return next(e)
     }
 
     if (typeof e.text === 'string' && e.text.trim()) {
-      recordEvent('User: ' + e.text.replace(/\s+/g, ' ').slice(0, 72))
+      currentUserPrompt = e.text.trim()
+      recordEvent('User: ' + e.text.replace(/\s+/g, ' ').slice(0, 96))
     }
 
-    // Peek whisper before next(), commit consumption ONLY if prompt is not dropped
     const whisper = buildWhisper(answered)
     if (!whisper) return next(e)
 
@@ -1008,21 +1267,15 @@ export function register(on, options = {}) {
       stats.cardsExpired += pending.length
       pending = []
       lastUndo = null
-      lastReveal = null
+      lastReceipt = null
       noteMode = false
       noteTargetId = null
       noteDraft = ''
+      editingLogId = null
+      editingLogNote = ''
       $.ui.invalidate('ui.render')
       await persistLedger($)
       return { text: 'Cleared pending assumption queue.', isTextDisplayOnly: true }
-    }
-    if (arg === 'clear archive') {
-      const before = answered.length
-      answered = answered.filter((c) => c.answer !== 'skip')
-      if (lastUndo?.card && !answered.some((c) => c.id === lastUndo.card.id)) lastUndo = null
-      $.ui.invalidate('ui.render')
-      await persistLedger($)
-      return { text: `Cleared ${before - answered.length} archived card(s) from the Log.`, isTextDisplayOnly: true }
     }
     if (arg === 'probe') {
       userDismissedPane = false
@@ -1041,6 +1294,7 @@ export function register(on, options = {}) {
       paneOpen = false
       if (e.origin?.kind === 'person') {
         userDismissedPane = true
+        abortActiveAutoFork()
         await persistLedger($)
       }
       $.ui.invalidate('ui.render')
@@ -1079,126 +1333,317 @@ export function register(on, options = {}) {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const redraw = () => $.ui.invalidate('ui.render')
 
-    const headerChildren = [
-      Button({
-        key: 'tab-queue',
-        label: `Queue (${pending.length})`,
-        hotkey: '1',
-        plain: true,
-        dimColor: activeTab !== 'queue',
-        onPress: () => {
-          activeTab = 'queue'
-          redraw()
-        },
-      }),
-      Button({
-        key: 'tab-log',
-        label: `Log (${answered.length})`,
-        hotkey: '2',
-        plain: true,
-        dimColor: activeTab !== 'log',
-        onPress: () => {
-          activeTab = 'log'
-          noteMode = false
-          noteTargetId = null
-          noteDraft = ''
-          redraw()
-        },
-      }),
-    ]
-
-    if (forkInFlight) {
-      headerChildren.push(Text({ dimColor: true, children: ['· probing…'] }))
-    }
-
+    // Clean top bar: plain tabs with NO numbered shortcut badges; show probing… only when queue is empty
     const headerRow = Box({
       flexDirection: 'row',
-      flexWrap: 'wrap',
-      columnGap: 2,
-      children: headerChildren,
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      children: [
+        Box({
+          flexDirection: 'row',
+          columnGap: 'md',
+          children: [
+            Button({
+              key: 'tab-queue',
+              label: pending.length > 0 ? `Queue (${pending.length})` : 'Queue',
+              plain: true,
+              dimColor: activeTab !== 'queue',
+              onPress: () => {
+                activeTab = 'queue'
+                editingLogId = null
+                editingLogNote = ''
+                redraw()
+              },
+            }),
+            Button({
+              key: 'tab-log',
+              label: answered.length > 0 ? `Log (${answered.length})` : 'Log',
+              plain: true,
+              dimColor: activeTab !== 'log',
+              onPress: () => {
+                activeTab = 'log'
+                logLimit = LOG_PAGE_SIZE
+                noteMode = false
+                noteTargetId = null
+                noteDraft = ''
+                editingLogId = null
+                editingLogNote = ''
+                redraw()
+              },
+            }),
+          ],
+        }),
+        ...(forkInFlight && pending.length === 0
+          ? [Text({ size: 'caption', dimColor: true, children: ['probing…'] })]
+          : []),
+      ],
     })
 
     let body = []
 
     if (activeTab === 'log') {
       if (answered.length === 0) {
-        body = [Text({ dimColor: true, children: ['No answered assumptions yet.'] })]
+        body = [Text({ size: 'footnote', dimColor: true, children: ['No answered assumptions yet.'] })]
       } else {
-        body = [...answered]
-          .reverse()
-          .filter((c, i, arr) => c.answer === 'skip' || arr.slice(0, i).filter((x) => x.answer !== 'skip').length < 12)
-          .map((c) => {
-            const belief = isBeliefCard(c)
-            const lean = belief
-              ? c.agentLeaning === 'A'
-                ? 'Agree'
-                : c.agentLeaning === 'B'
-                  ? 'Disagree'
-                  : '?'
-              : c.agentLeaning === 'unknown'
-                ? '?'
-                : c.agentLeaning
-            const leanPrefix = belief ? 'agent assumed' : 'agent leaning'
-            const tag = belief
-              ? c.answer === 'A'
-                ? '✓'
-                : c.answer === 'B'
-                  ? '✗'
-                  : c.answer === 'depends'
-                    ? '~'
-                    : c.answer === 'unclear'
-                      ? '?'
-                      : c.answer === 'delegate'
-                        ? 'DC'
-                        : '—'
-              : c.answer === 'depends'
-                ? 'Dep'
-                : c.answer === 'unclear'
-                  ? ' ? '
-                  : c.answer === 'delegate'
-                    ? 'You'
-                    : c.answer === 'skip'
-                      ? '—'
-                      : ` ${c.answer} `
-            const noteStr = c.note ? ` · "${c.note}"` : ''
-            const altStr = c.altitude ? `${c.altitude} · ` : ''
-            const titleRow =
-              c.answer === 'skip'
-                ? Box({
+        const reversed = [...answered].reverse()
+        const visible = reversed.slice(0, logLimit)
+        const rows = visible.map((c) => {
+          const belief = isBeliefCard(c)
+          const stanceText = choiceLabel(c)
+          const leanText =
+            c.agentLeaning === 'unknown'
+              ? null
+              : belief
+                ? `agent assumed ${c.agentLeaning === 'A' ? 'Agree' : 'Disagree'}`
+                : `agent leaned ${c.agentLeaning}`
+          const metaLine = [
+            c.answer === 'skip' && c.autoArchived ? 'Pushed out' : stanceText,
+            leanText,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+
+          const isEditing = editingLogId === c.id
+          const titleRow =
+            c.answer === 'skip'
+              ? Box({
+                  flexDirection: 'row',
+                  justifyContent: 'space-between',
+                  columnGap: 'sm',
+                  children: [
+                    Text({ size: 'body', dimColor: true, children: [c.title] }),
+                    Button({
+                      key: `restore-${c.id}`,
+                      label: 'Restore',
+                      plain: true,
+                      onPress: async () => {
+                        await handleRestore($, c.id)
+                      },
+                    }),
+                  ],
+                })
+              : Box({
+                  flexDirection: 'row',
+                  justifyContent: 'space-between',
+                  columnGap: 'sm',
+                  children: [
+                    Text({ size: 'body', weight: 'semibold', children: [c.title] }),
+                    Button({
+                      key: `edit-${c.id}`,
+                      label: isEditing ? 'Close' : 'Edit',
+                      plain: true,
+                      dimColor: !isEditing,
+                      onPress: () => {
+                        if (isEditing) {
+                          editingLogId = null
+                          editingLogNote = ''
+                        } else {
+                          editingLogId = c.id
+                          editingLogNote = c.note ?? ''
+                        }
+                        redraw()
+                      },
+                    }),
+                  ],
+                })
+
+          const logChildren = [
+            titleRow,
+            Text({ size: 'footnote', dimColor: true, children: [metaLine] }),
+          ]
+          if (c.note && !isEditing) {
+            logChildren.push(Text({ size: 'footnote', children: [`Note: ${c.note}`] }))
+          }
+
+          if (isEditing && c.answer !== 'skip') {
+            const pickEditedStance = (choice) => async () => {
+              await handleEditAnswer($, c.id, choice, editingLogNote)
+              editingLogId = null
+              editingLogNote = ''
+              redraw()
+            }
+            const stanceLabel = (choice, text) => (c.answer === choice ? `✓ ${text}` : text)
+            const editStanceControls = belief
+              ? Box({
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  columnGap: 'sm',
+                  rowGap: 'sm',
+                  children: [
+                    Button({
+                      key: `edit-a-${c.id}`,
+                      label: stanceLabel('A', 'Agree'),
+                      onPress: pickEditedStance('A'),
+                    }),
+                    Button({
+                      key: `edit-b-${c.id}`,
+                      label: stanceLabel('B', 'Disagree'),
+                      onPress: pickEditedStance('B'),
+                    }),
+                    Button({
+                      key: `edit-depends-${c.id}`,
+                      label: stanceLabel('depends', 'Mixed'),
+                      onPress: pickEditedStance('depends'),
+                    }),
+                    Button({
+                      key: `edit-idk-${c.id}`,
+                      label: stanceLabel('idk', "Don't know"),
+                      onPress: pickEditedStance('idk'),
+                    }),
+                    Button({
+                      key: `edit-unclear-${c.id}`,
+                      label: stanceLabel('unclear', 'Unclear'),
+                      plain: true,
+                      dimColor: c.answer !== 'unclear',
+                      onPress: pickEditedStance('unclear'),
+                    }),
+                  ],
+                })
+              : Box({
+                  flexDirection: 'column',
+                  rowGap: 'sm',
+                  children: [
+                    Box({
+                      flexDirection: 'column',
+                      width: '100%',
+                      children: [
+                        Button({
+                          key: `edit-a-${c.id}`,
+                          children: [stanceLabel('A', c.poleA)],
+                          onPress: pickEditedStance('A'),
+                        }),
+                      ],
+                    }),
+                    Box({
+                      flexDirection: 'column',
+                      width: '100%',
+                      children: [
+                        Button({
+                          key: `edit-b-${c.id}`,
+                          children: [stanceLabel('B', c.poleB)],
+                          onPress: pickEditedStance('B'),
+                        }),
+                      ],
+                    }),
+                    Box({
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      columnGap: 'sm',
+                      children: [
+                        Button({
+                          key: `edit-depends-${c.id}`,
+                          label: stanceLabel('depends', 'Depends'),
+                          onPress: pickEditedStance('depends'),
+                        }),
+                        Button({
+                          key: `edit-idk-${c.id}`,
+                          label: stanceLabel('idk', "Don't know"),
+                          onPress: pickEditedStance('idk'),
+                        }),
+                        Button({
+                          key: `edit-delegate-${c.id}`,
+                          label: stanceLabel('delegate', 'You choose'),
+                          plain: true,
+                          dimColor: c.answer !== 'delegate',
+                          onPress: pickEditedStance('delegate'),
+                        }),
+                        Button({
+                          key: `edit-unclear-${c.id}`,
+                          label: stanceLabel('unclear', 'Unclear'),
+                          plain: true,
+                          dimColor: c.answer !== 'unclear',
+                          onPress: pickEditedStance('unclear'),
+                        }),
+                      ],
+                    }),
+                  ],
+                })
+
+            logChildren.push(
+              Box({
+                flexDirection: 'column',
+                rowGap: 'sm',
+                width: '100%',
+                children: [
+                  editStanceControls,
+                  Input({
+                    key: `edit-note-${c.id}`,
+                    label: 'Note',
+                    placeholder: 'Add or edit note (Enter to save)',
+                    value: editingLogNote,
+                    rows: 3,
+                    submitLabel: 'save',
+                    onInput: (value) => {
+                      editingLogNote = value
+                    },
+                    onSubmit: async (value) => {
+                      await handleEditAnswer($, c.id, c.answer, value)
+                      editingLogId = null
+                      editingLogNote = ''
+                      redraw()
+                    },
+                  }),
+                  Box({
                     flexDirection: 'row',
-                    columnGap: 2,
+                    columnGap: 'sm',
                     children: [
-                      Text({ dimColor: true, children: [`[${tag}] ${c.title}${c.autoArchived ? ' (pushed out)' : ''}`] }),
                       Button({
-                        key: `restore-${c.id}`,
-                        label: 'Restore',
-                        plain: true,
+                        key: `edit-save-note-${c.id}`,
+                        label: 'Save note',
                         onPress: async () => {
-                          await handleRestore($, c.id)
+                          await handleEditAnswer($, c.id, c.answer, editingLogNote)
+                          editingLogId = null
+                          editingLogNote = ''
+                          redraw()
+                        },
+                      }),
+                      Button({
+                        key: `edit-cancel-${c.id}`,
+                        label: 'Done',
+                        plain: true,
+                        dimColor: true,
+                        onPress: () => {
+                          editingLogId = null
+                          editingLogNote = ''
+                          redraw()
                         },
                       }),
                     ],
-                  })
-                : Text({ children: [`[${tag}] ${c.title}`] })
-            return Box({
-              key: `log-${c.id}`,
-              flexDirection: 'column',
-              children: [
-                titleRow,
-                Text({
-                  dimColor: true,
-                  children: [`  ${leanPrefix}: ${lean} · ${altStr}${c.dimension}/${c.lens}${noteStr}`],
-                }),
-              ],
-            })
+                  }),
+                ],
+              }),
+            )
+          }
+
+          return Box({
+            key: `log-${c.id}`,
+            flexDirection: 'column',
+            rowGap: isEditing ? 'sm' : 0,
+            children: logChildren,
           })
+        })
+
+        if (reversed.length > logLimit) {
+          rows.push(
+            Button({
+              key: 'log-show-older',
+              label: `Show older (${reversed.length - logLimit} more)`,
+              plain: true,
+              dimColor: true,
+              onPress: () => {
+                logLimit += LOG_PAGE_SIZE
+                redraw()
+              },
+            }),
+          )
+        }
+        body = rows
       }
     } else if (pending.length === 0) {
       const emptyControls = [
         Button({
           key: 'probe-now',
           label: 'Probe now',
-          hotkey: 'p',
           onPress: () => {
             scheduleFork($, 'manual-probe', { force: true })
           },
@@ -1209,8 +1654,8 @@ export function register(on, options = {}) {
           Button({
             key: 'undo-last',
             label: 'Undo',
-            hotkey: 'u',
             plain: true,
+            dimColor: true,
             onPress: async () => {
               await handleUndo($)
             },
@@ -1219,14 +1664,15 @@ export function register(on, options = {}) {
       }
       body = [
         Text({
+          size: 'footnote',
           dimColor: true,
           children: [
             forkInFlight
-              ? 'Scanning recent decisions for assumptions…'
-              : 'No pending cards. Cards appear automatically as Claude works.',
+              ? 'Excavating hidden assumptions from the current work…'
+              : 'All caught up. Assumptions appear automatically while Claude works.',
           ],
         }),
-        Box({ flexDirection: 'row', flexWrap: 'wrap', columnGap: 2, children: emptyControls }),
+        Box({ flexDirection: 'row', flexWrap: 'wrap', columnGap: 'md', children: emptyControls }),
       ]
     } else {
       const viewedIdx = viewedId ? pending.findIndex((c) => c.id === viewedId) : -1
@@ -1237,7 +1683,17 @@ export function register(on, options = {}) {
       viewedId = card.id
       const cardId = card.id
       const belief = isBeliefCard(card)
-      const ageTurns = turnIndex - (card.createdTurn ?? 0)
+
+      const navTo = (delta) => () => {
+        const target = cursor + delta
+        if (target < 0 || target >= pending.length) return
+        cursor = target
+        viewedId = pending[target].id
+        noteMode = false
+        noteTargetId = null
+        noteDraft = ''
+        redraw()
+      }
 
       const poleButton = (key, hotkey, choice, text) =>
         Box({
@@ -1256,182 +1712,198 @@ export function register(on, options = {}) {
           ],
         })
 
-      const primaryControls = belief
+      // 4 equal-weight stance buttons for belief cards (only these carry quick a/b/d/k hotkeys)
+      const answerControls = belief
         ? Box({
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            columnGap: 2,
+            flexDirection: 'column',
+            rowGap: 'sm',
             children: [
-              Button({
-                key: 'pick-a',
-                label: 'Agree',
-                hotkey: 'a',
-                onPress: async () => {
-                  await recordAnswer($, cardId, 'A')
-                },
+              Box({
+                flexDirection: 'row',
+                columnGap: 'sm',
+                children: [
+                  Button({
+                    key: 'pick-a',
+                    label: 'Agree',
+                    hotkey: 'a',
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'A')
+                    },
+                  }),
+                  Button({
+                    key: 'pick-b',
+                    label: 'Disagree',
+                    hotkey: 'b',
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'B')
+                    },
+                  }),
+                ],
               }),
-              Button({
-                key: 'pick-b',
-                label: 'Disagree',
-                hotkey: 'b',
-                onPress: async () => {
-                  await recordAnswer($, cardId, 'B')
-                },
+              Box({
+                flexDirection: 'row',
+                columnGap: 'sm',
+                children: [
+                  Button({
+                    key: 'pick-depends',
+                    label: 'Mixed',
+                    hotkey: 'd',
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'depends')
+                    },
+                  }),
+                  Button({
+                    key: 'pick-idk',
+                    label: "Don't know",
+                    hotkey: 'k',
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'idk')
+                    },
+                  }),
+                ],
               }),
             ],
           })
         : Box({
             flexDirection: 'column',
-            rowGap: 1,
-            children: [poleButton('pick-a', 'a', 'A', card.poleA), poleButton('pick-b', 'b', 'B', card.poleB)],
+            rowGap: 'sm',
+            children: [
+              poleButton('pick-a', 'a', 'A', card.poleA),
+              poleButton('pick-b', 'b', 'B', card.poleB),
+              Box({
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                columnGap: 'sm',
+                children: [
+                  Button({
+                    key: 'pick-depends',
+                    label: 'Depends',
+                    hotkey: 'd',
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'depends')
+                    },
+                  }),
+                  Button({
+                    key: 'pick-idk',
+                    label: "Don't know",
+                    hotkey: 'k',
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'idk')
+                    },
+                  }),
+                  Button({
+                    key: 'pick-delegate',
+                    label: 'You choose',
+                    plain: true,
+                    dimColor: true,
+                    onPress: async () => {
+                      await recordAnswer($, cardId, 'delegate')
+                    },
+                  }),
+                ],
+              }),
+            ],
           })
 
-      const secondaryButtons = [
-        Button({
-          key: 'pick-depends',
-          label: belief ? 'Mixed' : 'Depends',
-          hotkey: 'd',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'depends')
-          },
-        }),
-        Button({
-          key: 'pick-unclear',
-          label: 'Unclear',
-          hotkey: 'q',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'unclear')
-          },
-        }),
-        Button({
-          key: 'pick-delegate',
-          label: belief ? "Don't care" : 'You choose',
-          hotkey: 'y',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'delegate')
-          },
-        }),
-        Button({
-          key: 'add-note',
-          label: 'Note',
-          hotkey: 'n',
-          plain: true,
-          dimColor: true,
-          onPress: () => {
-            noteMode = !noteMode
-            noteTargetId = noteMode ? cardId : null
-            if (!noteMode) noteDraft = ''
-            redraw()
-          },
-        }),
-      ]
-
-      if (lastUndo) {
-        secondaryButtons.push(
+      // Clean utility row without noisy shortcut badges
+      const utilityRow = Box({
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        columnGap: 'md',
+        children: [
           Button({
-            key: 'undo-last',
-            label: 'Undo',
-            hotkey: 'u',
+            key: 'pick-unclear',
+            label: 'Unclear',
             plain: true,
             dimColor: true,
             onPress: async () => {
-              await handleUndo($)
+              await recordAnswer($, cardId, 'unclear')
             },
           }),
-        )
-      }
-
-      secondaryButtons.push(
-        Button({
-          key: 'pick-skip',
-          label: 'Skip',
-          hotkey: 's',
-          plain: true,
-          dimColor: true,
-          onPress: async () => {
-            await recordAnswer($, cardId, 'skip')
-          },
-        }),
-      )
-
-      const headerBits = [
-        pending.length > 1 && `${cursor + 1} of ${pending.length}`,
-        card.altitude || null,
-        card.lens || null,
-        ageTurns >= 1 && 'earlier turn',
-      ]
-        .filter(Boolean)
-        .join(' · ')
-
-      const navTo = (delta) => () => {
-        const target = cursor + delta
-        if (target < 0 || target >= pending.length) return
-        cursor = target
-        viewedId = pending[target].id
-        noteMode = false
-        noteTargetId = null
-        noteDraft = ''
-        redraw()
-      }
-      const headerChildren = []
-      if (pending.length > 1) {
-        headerChildren.push(
-          Button({ key: 'nav-prev', label: '‹', hotkey: '<', plain: true, dimColor: cursor === 0, onPress: navTo(-1) }),
-        )
-      }
-      if (headerBits) headerChildren.push(Text({ dimColor: true, children: [headerBits] }))
-      if (pending.length > 1) {
-        headerChildren.push(
           Button({
-            key: 'nav-next',
-            label: '›',
-            hotkey: '>',
+            key: 'add-note',
+            label: card.pendingNote ? 'Edit note' : 'Note',
             plain: true,
-            dimColor: cursor === pending.length - 1,
-            onPress: navTo(1),
+            dimColor: true,
+            onPress: async () => {
+              noteMode = !noteMode
+              noteTargetId = noteMode ? cardId : null
+              noteDraft = noteMode ? (card.pendingNote ?? '') : ''
+              redraw()
+              if (noteMode) {
+                await focusElementSafe($, 'note-input')
+              }
+            },
+          }),
+          Button({
+            key: 'pick-skip',
+            label: 'Skip',
+            plain: true,
+            dimColor: true,
+            onPress: async () => {
+              await recordAnswer($, cardId, 'skip')
+            },
+          }),
+        ],
+      })
+
+      const claimChildren = []
+      if (pending.length > 1) {
+        claimChildren.push(
+          Box({
+            flexDirection: 'row',
+            columnGap: 'sm',
+            children: [
+              Button({
+                key: 'nav-prev',
+                label: '‹',
+                plain: true,
+                dimColor: cursor === 0,
+                onPress: navTo(-1),
+              }),
+              Text({ size: 'caption', dimColor: true, children: [`${cursor + 1} of ${pending.length}`] }),
+              Button({
+                key: 'nav-next',
+                label: '›',
+                plain: true,
+                dimColor: cursor === pending.length - 1,
+                onPress: navTo(1),
+              }),
+            ],
           }),
         )
+      }
+      claimChildren.push(Text({ size: 'body', weight: 'semibold', children: [card.title] }))
+      if (card.grounding) {
+        claimChildren.push(Text({ size: 'footnote', dimColor: true, children: [card.grounding] }))
+      }
+      if (card.pendingNote) {
+        claimChildren.push(Text({ size: 'footnote', children: [`Note: ${card.pendingNote}`] }))
       }
 
       body = [
         Box({
           flexDirection: 'column',
-          rowGap: 0,
-          children: [
-            ...(headerChildren.length
-              ? [Box({ flexDirection: 'row', columnGap: 1, children: headerChildren })]
-              : []),
-            Text({ bold: true, children: [card.title] }),
-            ...(card.grounding ? [Text({ dimColor: true, children: [card.grounding] })] : []),
-          ],
+          rowGap: 'sm',
+          children: claimChildren,
         }),
-        primaryControls,
-        Box({
-          flexDirection: 'row',
-          flexWrap: 'wrap',
-          columnGap: 2,
-          children: secondaryButtons,
-        }),
+        answerControls,
+        utilityRow,
       ]
 
       if (noteMode) {
         body.push(
           Box({
-            flexDirection: 'row',
-            flexWrap: 'wrap',
-            columnGap: 1,
+            flexDirection: 'column',
+            rowGap: 'sm',
+            width: '100%',
             children: [
               Input({
                 key: 'note-input',
                 label: 'Note',
-                placeholder: 'Short nuance (Enter to save)',
+                placeholder: 'Write context or nuance (Enter to save)',
                 value: noteDraft,
+                rows: 4,
                 submitLabel: 'save',
                 autoFocus: true,
                 onInput: (value) => {
@@ -1441,16 +1913,30 @@ export function register(on, options = {}) {
                   await handleNoteSubmit($, value)
                 },
               }),
-              Button({
-                key: 'cancel-note',
-                label: 'Cancel',
-                plain: true,
-                onPress: () => {
-                  noteMode = false
-                  noteTargetId = null
-                  noteDraft = ''
-                  redraw()
-                },
+              Box({
+                flexDirection: 'row',
+                columnGap: 'sm',
+                children: [
+                  Button({
+                    key: 'save-note',
+                    label: 'Save note',
+                    onPress: async () => {
+                      await handleNoteSubmit($, noteDraft)
+                    },
+                  }),
+                  Button({
+                    key: 'cancel-note',
+                    label: 'Cancel',
+                    plain: true,
+                    dimColor: true,
+                    onPress: () => {
+                      noteMode = false
+                      noteTargetId = null
+                      noteDraft = ''
+                      redraw()
+                    },
+                  }),
+                ],
               }),
             ],
           }),
@@ -1458,39 +1944,36 @@ export function register(on, options = {}) {
       }
     }
 
-    // Calm reveal line (never a score)
-    if (lastReveal && activeTab === 'queue') {
-      const isBelief = lastReveal.kind === 'belief'
-      const choiceText = isBelief
-        ? lastReveal.choice === 'A'
-          ? 'Agreed'
-          : lastReveal.choice === 'B'
-            ? 'Disagreed'
-            : lastReveal.choice === 'depends'
-              ? 'Mixed'
-              : lastReveal.choice === 'unclear'
-                ? 'Unclear'
-                : lastReveal.choice === 'delegate'
-                  ? "Don't care"
-                  : 'Skipped'
-        : REVEAL_LABELS[lastReveal.choice] ?? lastReveal.choice
-      const leanTxt =
-        lastReveal.agentLeaning === 'unknown'
-          ? ''
-          : isBelief
-            ? ` · agent assumed: ${lastReveal.agentLeaning === 'A' ? 'Agree' : 'Disagree'}`
-            : ` · agent leaning: ${lastReveal.agentLeaning}`
+    // Concise receipt + Undo beside it (previous claim & agent leaning stay calmly in the Log)
+    if (lastReceipt && activeTab === 'queue') {
+      const receiptChildren = [
+        Text({ size: 'caption', dimColor: true, children: [`Answered "${lastReceipt.label}"`] }),
+      ]
+      if (lastUndo && pending.length > 0) {
+        receiptChildren.push(
+          Button({
+            key: 'undo-last',
+            label: 'Undo',
+            plain: true,
+            dimColor: true,
+            onPress: async () => {
+              await handleUndo($)
+            },
+          }),
+        )
+      }
       body.push(
-        Text({
-          dimColor: true,
-          children: [`Last: ${choiceText}${leanTxt} (${lastReveal.title})`],
+        Box({
+          flexDirection: 'row',
+          columnGap: 'md',
+          children: receiptChildren,
         }),
       )
     }
 
     return Box({
       flexDirection: 'column',
-      rowGap: 1,
+      rowGap: 'md',
       children: [headerRow, ...body],
     })
   })

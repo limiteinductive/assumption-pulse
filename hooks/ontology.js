@@ -470,17 +470,21 @@ export function buildForkPrompt({
   allowDecision = false,
   highTension = false,
   pendingCount = 0,
+  desiredCount = 2,
+  currentUserPrompt = '',
+  isStandaloneFallback = false,
   reason = 'interval',
 }) {
+  const countTarget = Math.max(1, Math.min(3, Number(desiredCount) || 2))
   const eventsBlock =
     recentEvents.length > 0
-      ? recentEvents.slice(-8).map((ev) => `- ${ev}`).join('\n')
+      ? recentEvents.slice(-10).map((ev) => `- ${ev}`).join('\n')
       : '- (recent conversation steps)'
 
   const coveredBlock =
     coveredItems.length > 0
       ? coveredItems
-          .slice(-18)
+          .slice(-24)
           .map((item) => {
             const claimBit = item.claim ? `"${item.claim}"` : `[${item.fingerprint}]`
             return `- ${claimBit} (if wrong: ${item.ifOther})`
@@ -496,10 +500,15 @@ export function buildForkPrompt({
     ? 'Tension boost: the user aligned with the last few cards. Dig deeper for a genuinely uncomfortable, lower-confidence, or surprising belief—still return {"cards":[]} if none exists.'
     : 'Uncertainty bar: ONLY emit a belief if your confidence in it is <= 75% (or being wrong would quietly waste significant effort). Drop anything a user would obviously nod yes to.'
 
-  const cadenceLine =
-    pendingCount === 0
-      ? 'The user is actively watching while you work and their queue is EMPTY—dig into the current work, environment, user habits, or bigger frame to surface 1 to 2 genuinely non-obvious hidden assumptions (still return {"cards":[]} if nothing real exists; never emit boilerplate).'
-      : 'The user already has cards queued—surface 0 to 2 cards only if genuinely new, non-obvious assumptions just surfaced (returning {"cards":[]} is fine).'
+  const cadenceLine = `Find up to ${countTarget} distinct, still-unasked hidden assumptions the current approach relies on; each must change a different next action if wrong (return {"cards":[]} only if nothing distinct and real remains; never emit boilerplate).`
+
+  const fallbackContext = isStandaloneFallback
+    ? [
+        '',
+        'Current user request (first-turn snapshot before full transcript is cached):',
+        currentUserPrompt ? currentUserPrompt.slice(0, 1200) : '(see recent session activity below)',
+      ].join('\n')
+    : ''
 
   const schemaBlock = allowDecision
     ? [
@@ -518,8 +527,9 @@ export function buildForkPrompt({
     'SIDE-CHANNEL ASSUMPTION EXCAVATION — you have NO tools here. Answer immediately in STRICT JSON ONLY with minimal deliberation (no markdown fences, no prose, do NOT continue the task).',
     '',
     'Your job is NOT to ask surface micro-decisions ("Should button X do A or B?", "Which tab?", "Which flag name?").',
-    'Instead, EXCAVATE ONE LEVEL DEEPER: start from concrete work you just did, ask "what non-obvious, unstated BELIEF about the user, their real-world environment, the horizon, or the problem frame has to be true for this work to make sense?", and emit 0 to 2 atomic cards.',
+    `Instead, EXCAVATE ONE LEVEL DEEPER: start from concrete work you are doing, ask "what non-obvious, unstated BELIEF about the user, their real-world environment, the horizon, or the problem frame has to be true for this work to make sense?", and emit 0 to ${countTarget} atomic cards.`,
     cadenceLine,
+    fallbackContext,
     '',
     'Domain-neutral examples across the 3 altitudes (notice every claim is user-judgeable, NOT a library API fact the agent should just look up):',
     '- [mechanism] claim="Production traffic stays below ~10k rows per tenant, so in-memory aggregation is safe." / counterClaim="Enterprise tenants already exceed ~100k rows and will choke in-memory aggregation."',

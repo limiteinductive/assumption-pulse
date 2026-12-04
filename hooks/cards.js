@@ -3,7 +3,7 @@
 
 import { ALTITUDES, LENSES, getAltitude, getLens } from './ontology.js'
 
-export const MAX_QUEUE_SIZE = 4
+export const MAX_QUEUE_SIZE = 5
 export const STALE_TURNS = 2
 export const STALE_TOOL_STEPS = 16
 
@@ -72,7 +72,7 @@ export function isBeliefCard(card) {
  */
 export function parseForkResponse(
   text,
-  { fallbackLens = LENSES[0], fallbackAltitude = ALTITUDES[0], allowDecision = true } = {},
+  { fallbackLens = LENSES[0], fallbackAltitude = ALTITUDES[0], allowDecision = true, maxCards = 3 } = {},
 ) {
   if (typeof text !== 'string' || !text.trim()) return []
   let raw = text.trim()
@@ -180,7 +180,7 @@ export function parseForkResponse(
       })
     }
 
-    if (valid.length >= 2) break
+    if (valid.length >= maxCards) break
   }
 
   return valid
@@ -358,7 +358,7 @@ export function isAlignedAnswer(card) {
 export function isNotableReaction(card) {
   if (!card || !card.answer) return false
   if (isDivergent(card)) return true
-  if (card.answer === 'depends' || card.answer === 'unclear') return true
+  if (card.answer === 'depends' || card.answer === 'unclear' || card.answer === 'idk') return true
   if (typeof card.note === 'string' && card.note.trim().length > 0) return true
   return false
 }
@@ -383,8 +383,9 @@ export function choiceLabel(card) {
   if (isBeliefCard(card)) {
     if (card.answer === 'A') return 'Agreed'
     if (card.answer === 'B') return 'Disagreed'
-    if (card.answer === 'depends') return 'Mixed feelings'
-    if (card.answer === 'unclear') return "Don't understand (?)"
+    if (card.answer === 'depends') return 'Mixed'
+    if (card.answer === 'idk') return "Don't know"
+    if (card.answer === 'unclear') return 'Unclear'
     if (card.answer === 'delegate') return "Don't care (your call)"
     if (card.answer === 'skip' && card.autoArchived) return 'Not answered (pushed out of a full queue)'
     if (card.answer === 'skip') return 'Skipped'
@@ -394,6 +395,7 @@ export function choiceLabel(card) {
   if (card.answer === 'A') return `A (${card.poleA})`
   if (card.answer === 'B') return `B (${card.poleB})`
   if (card.answer === 'depends') return 'Depends / mixed'
+  if (card.answer === 'idk') return "Don't know"
   if (card.answer === 'unclear') return 'Unclear (?)'
   if (card.answer === 'delegate') return 'You choose (delegated to agent)'
   if (card.answer === 'skip' && card.autoArchived) return 'Not answered (pushed out of a full queue)'
@@ -429,9 +431,11 @@ export function buildWhisper(answeredCards) {
       const tag =
         c.answer === 'depends'
           ? 'Mixed feelings'
-          : c.answer === 'unclear'
-            ? "Don't understand"
-            : choiceLabel(c)
+          : c.answer === 'idk'
+            ? "Don't know"
+            : c.answer === 'unclear'
+              ? "Don't understand"
+              : choiceLabel(c)
       return {
         ids: [c.id],
         text: `[Side pane: user marked "${c.title}" as "${tag}"${noteSuffix}. Optional: call check_assumptions for details.]`,
@@ -447,9 +451,11 @@ export function buildWhisper(answeredCards) {
     const tag =
       c.answer === 'depends'
         ? 'Depends'
-        : c.answer === 'unclear'
-          ? 'Unclear'
-          : `picked ${c.answer}`
+        : c.answer === 'idk'
+          ? "Don't know"
+          : c.answer === 'unclear'
+            ? 'Unclear'
+            : `picked ${c.answer}`
     return {
       ids: [c.id],
       text: `[Side pane: user marked "${c.title}" as ${tag}${noteSuffix}. Optional: call check_assumptions for details.]`,
@@ -458,17 +464,20 @@ export function buildWhisper(answeredCards) {
 
   let diverged = 0
   let depends = 0
+  let idk = 0
   let unclear = 0
   let noted = 0
   for (const c of notable) {
     if (isDivergent(c)) diverged += 1
     else if (c.answer === 'depends') depends += 1
+    else if (c.answer === 'idk') idk += 1
     else if (c.answer === 'unclear') unclear += 1
     else if (c.note) noted += 1
   }
   const parts = []
   if (diverged) parts.push(`${diverged} diverged`)
   if (depends) parts.push(`${depends} mixed`)
+  if (idk) parts.push(`${idk} don't know`)
   if (unclear) parts.push(`${unclear} unclear`)
   if (noted) parts.push(`${noted} noted`)
 
