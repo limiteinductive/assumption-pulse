@@ -12,7 +12,9 @@ Installed adb and platform-tools for USB deployment
 [ Agree (a) ]  [ Disagree (b) ]
 [ Mixed (d) ]  [ Don't know (k) ]
 
-Unclear   Note   Skip
+Note: [ Optional note — sent with your answer          ]
+
+Unclear   Skip
 ```
 
 - **Zero friction:** Answering is optional. Claude never pauses waiting for you.
@@ -71,7 +73,7 @@ claude --plugin-dir ./assumption-pulse
 | **Mixed** / **Depends** | `d` | True in some situations, nuanced | Yes (once) |
 | **Don't know** | `k` | Undecided or unsure—don't silently assume | Yes (once) |
 | **Unclear** | — | Wording needs clarification | Yes (once) |
-| **Note** | — | Opens a focused multi-line note box; attaches to the card and carries into whichever stance you pick | Yes (once) |
+| **Note** *(always open)* | — | Multi-line note box right on the card; anything typed or dictated here is sent automatically with whichever answer you click | Yes (once) |
 | **Skip** | — | Moves the card to **Log** (can be **Restore**d later) | No |
 | **Undo** | — | Reverts the last answer and puts the card back on screen | — |
 | **Log → Edit** | — | Change your stance or note on any answered card | Yes (re-arms whisper if changed) |

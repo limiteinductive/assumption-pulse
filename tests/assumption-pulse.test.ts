@@ -562,8 +562,8 @@ test('end-to-end: subagents ignored, Option D whisper consumed once, check_assum
   expect(afterPullRes.context).toBeUndefined()
 })
 
-test('Note on card 2 after answering card 1 attaches to card 2 (not card 1), captures focus, and carries into stance', async ($, on) => {
-  const { clock, openCalls } = setupBaseStubs(on)
+test('always-open Note on card 2 after answering card 1 attaches to card 2 (not card 1) and carries into stance', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
   on('tool.call', () => ({ result: 'ok' }))
 
   on('model.fork', () => ({
@@ -597,26 +597,21 @@ test('Note on card 2 after answering card 1 attaches to card 2 (not card 1), cap
   await ui.press({ key: 'pick-a' })
   await clock.advance(400)
 
-  // Now Card Two is visible; press Note -> requests pane focus and renders a multiline autoFocus Input
+  // Now Card Two is visible and its multiline Note input is already open with a per-card key
   expect(await ui.find({ type: 'Text', text: /Card Two/ })).toBeDefined()
-  const opensBeforeNote = openCalls.length
-  await ui.press({ key: 'add-note' })
-  expect(openCalls.length).toBeGreaterThan(opensBeforeNote)
-  expect(openCalls[openCalls.length - 1].focus).toBe(true)
-  const noteField: any = await ui.find({ key: 'note-input' })
+  const noteField: any = await ui.find({ type: 'Input' })
   expect(noteField).toBeDefined()
-  expect(noteField.props?.rows).toBeGreaterThanOrEqual(4)
-  expect(noteField.props?.autoFocus).toBe(true)
+  expect(noteField.key).toMatch(/^note-input-/)
+  expect(noteField.props?.rows).toBeGreaterThanOrEqual(3)
 
-  await ui.input({ key: 'note-input', text: 'partial draft', kind: 'change' })
-  // Trigger a redraw via turn.start
+  await ui.input({ key: noteField.key, text: 'partial draft', kind: 'change' })
+  // Trigger a redraw via turn.start — draft survives
   await $.turn.start({ turnId: 't-redraw' })
-  // Submitting a note saves it onto Card Two and keeps Card Two visible for stance selection
-  await ui.input({ key: 'note-input', text: 'only for card two' })
-  expect(await ui.find({ type: 'Text', text: /Note: only for card two/ })).toBeDefined()
+  // Submitting via Enter persists pendingNote onto Card Two and keeps Card Two visible
+  await ui.input({ key: noteField.key, text: 'only for card two' })
   expect(await ui.find({ type: 'Text', text: /Card Two/ })).toBeDefined()
 
-  // Picking a stance carries the saved pendingNote into the ledger
+  // Picking a stance carries the note into the ledger
   await clock.advance(400)
   await ui.press({ key: 'pick-idk' })
   await ui.unmount()
@@ -1384,9 +1379,10 @@ test('first-turn nothing-to-fork falls back to $.model.complete, stops when idle
   const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Offline mode matters|Gym sessions always/ })).toBeDefined()
 
-  // Typing in Note and pressing a stance button directly (without hitting Enter) still saves the note
-  await ui.press({ key: 'add-note' })
-  await ui.input({ key: 'note-input', text: 'Basement gym has zero bars', kind: 'change' })
+  // Typing in the always-open Note box and pressing a stance button directly sends the note with the answer
+  const noteField: any = await ui.find({ type: 'Input' })
+  expect(noteField).toBeDefined()
+  await ui.input({ key: noteField.key, text: 'Basement gym has zero bars', kind: 'change' })
   await clock.advance(400)
   await ui.press({ key: 'pick-depends' })
   await ui.unmount()

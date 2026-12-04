@@ -88,9 +88,7 @@ let activeTab = 'queue' // 'queue' | 'log'
 let logLimit = LOG_PAGE_SIZE
 let cursor = 0 // index into pending of the card on screen
 let viewedId = null // id of the card on screen, so it stays put when the queue shifts
-let noteMode = false
-let noteTargetId = null
-let noteDraft = ''
+let noteDrafts = {} // cardId -> live note draft for the always-open Note input
 let editingLogId = null
 let editingLogNote = ''
 let lastAnswerAt = -Infinity
@@ -184,9 +182,7 @@ function resetSessionState() {
   logLimit = LOG_PAGE_SIZE
   cursor = 0
   viewedId = null
-  noteMode = false
-  noteTargetId = null
-  noteDraft = ''
+  noteDrafts = {}
   editingLogId = null
   editingLogNote = ''
   lastAnswerAt = -Infinity
@@ -429,15 +425,6 @@ async function openPaneSafe($, { focus = false } = {}) {
     return placed
   } catch {
     return { isPlaced: false }
-  }
-}
-
-async function focusElementSafe($, key) {
-  await openPaneSafe($, { focus: true })
-  try {
-    await $.ui.focus({ requestId: PANE_ID, key })
-  } catch {
-    // Ignore when host or test harness does not expose ui.focus
   }
 }
 
@@ -828,12 +815,12 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   pending = [...pending.slice(0, idx), ...pending.slice(idx + 1)]
 
   const answerMs = Math.max(0, now - (card.createdAt ?? now))
-  // Carry forward any pendingNote or in-progress noteDraft on this card before answering
-  const draftForCard = noteMode && noteTargetId === cardId ? noteDraft : ''
+  // Carry forward any in-progress note draft or saved pendingNote for this card
+  const draftForCard = typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : ''
   const cleanNote = (
     typeof noteText === 'string' && noteText.trim()
       ? noteText
-      : typeof draftForCard === 'string' && draftForCard.trim()
+      : draftForCard.trim()
         ? draftForCard
         : typeof card.pendingNote === 'string'
           ? card.pendingNote
@@ -882,9 +869,7 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     cardId: card.id,
   }
 
-  noteMode = false
-  noteTargetId = null
-  noteDraft = ''
+  delete noteDrafts[cardId]
   // User activity resets backoff and requests immediate refill if queue <= 3
   consecutiveEmptyForks = 0
   $.ui.invalidate('ui.render')
@@ -929,9 +914,6 @@ async function handleUndo($) {
   putBackInQueue(snapshot.card, snapshot.card.createdAt ?? 0)
 
   lastReceipt = null
-  noteMode = false
-  noteTargetId = null
-  noteDraft = ''
   $.ui.invalidate('ui.render')
   await persistLedger($)
 }
@@ -983,29 +965,23 @@ async function handleRestore($, cardId) {
   }
   putBackInQueue(card, now)
   activeTab = 'queue'
-  noteMode = false
-  noteTargetId = null
-  noteDraft = ''
   $.ui.invalidate('ui.render')
   await persistLedger($)
   return true
 }
 
 /**
- * Saving a note on a pending card attaches it to that card and keeps the card on screen
- * so the note carries through whichever stance (Agree / Disagree / Mixed / Don't know) the user picks.
+ * Pressing Enter in the always-open Note box persists the draft onto the card
+ * so it carries through whichever stance (Agree / Disagree / Mixed / Don't know) the user picks.
  */
-async function handleNoteSubmit($, value) {
+async function handleNoteSubmit($, targetId, value) {
   const clean = typeof value === 'string' ? value.trim() : ''
-  const targetId = noteTargetId
-  noteMode = false
-  noteTargetId = null
-  noteDraft = ''
-
   if (!targetId) {
     $.ui.invalidate('ui.render')
     return
   }
+
+  noteDrafts[targetId] = clean
 
   // 1. Pending card: save note onto the card and keep it visible for stance selection
   const pIdx = pending.findIndex((c) => c.id === targetId)
@@ -1025,6 +1001,7 @@ async function handleNoteSubmit($, value) {
       return { ...c, note: clean, whisperConsumed: false }
     })
     if (updated) {
+      delete noteDrafts[targetId]
       $.ui.invalidate('ui.render')
       await persistLedger($)
       return
@@ -1312,9 +1289,7 @@ export function register(on, options = {}) {
       pending = []
       lastUndo = null
       lastReceipt = null
-      noteMode = false
-      noteTargetId = null
-      noteDraft = ''
+      noteDrafts = {}
       editingLogId = null
       editingLogNote = ''
       $.ui.invalidate('ui.render')
@@ -1407,9 +1382,6 @@ export function register(on, options = {}) {
               onPress: () => {
                 activeTab = 'log'
                 logLimit = LOG_PAGE_SIZE
-                noteMode = false
-                noteTargetId = null
-                noteDraft = ''
                 editingLogId = null
                 editingLogNote = ''
                 redraw()
@@ -1733,9 +1705,6 @@ export function register(on, options = {}) {
         if (target < 0 || target >= pending.length) return
         cursor = target
         viewedId = pending[target].id
-        noteMode = false
-        noteTargetId = null
-        noteDraft = ''
         redraw()
       }
 
@@ -1865,27 +1834,36 @@ export function register(on, options = {}) {
             },
           }),
           Button({
-            key: 'add-note',
-            label: card.pendingNote ? 'Edit note' : 'Note',
-            plain: true,
-            dimColor: true,
-            onPress: async () => {
-              noteMode = !noteMode
-              noteTargetId = noteMode ? cardId : null
-              noteDraft = noteMode ? (card.pendingNote ?? '') : ''
-              redraw()
-              if (noteMode) {
-                await focusElementSafe($, 'note-input')
-              }
-            },
-          }),
-          Button({
             key: 'pick-skip',
             label: 'Skip',
             plain: true,
             dimColor: true,
             onPress: async () => {
               await recordAnswer($, cardId, 'skip')
+            },
+          }),
+        ],
+      })
+
+      const currentNoteValue =
+        typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : (card.pendingNote ?? '')
+
+      const noteBox = Box({
+        flexDirection: 'column',
+        width: '100%',
+        children: [
+          Input({
+            key: `note-input-${cardId}`,
+            label: 'Note',
+            placeholder: 'Optional note — sent with your answer',
+            value: currentNoteValue,
+            rows: 3,
+            submitLabel: 'save',
+            onInput: (value) => {
+              noteDrafts[cardId] = value
+            },
+            onSubmit: async (value) => {
+              await handleNoteSubmit($, cardId, value)
             },
           }),
         ],
@@ -1921,9 +1899,6 @@ export function register(on, options = {}) {
       if (card.grounding) {
         claimChildren.push(Text({ size: 'footnote', dimColor: true, children: [card.grounding] }))
       }
-      if (card.pendingNote) {
-        claimChildren.push(Text({ size: 'footnote', children: [`Note: ${card.pendingNote}`] }))
-      }
 
       body = [
         Box({
@@ -1932,60 +1907,9 @@ export function register(on, options = {}) {
           children: claimChildren,
         }),
         answerControls,
+        noteBox,
         utilityRow,
       ]
-
-      if (noteMode) {
-        body.push(
-          Box({
-            flexDirection: 'column',
-            rowGap: 'sm',
-            width: '100%',
-            children: [
-              Input({
-                key: 'note-input',
-                label: 'Note',
-                placeholder: 'Write context or nuance (Enter to save)',
-                value: noteDraft,
-                rows: 4,
-                submitLabel: 'save',
-                autoFocus: true,
-                onInput: (value) => {
-                  noteDraft = value
-                },
-                onSubmit: async (value) => {
-                  await handleNoteSubmit($, value)
-                },
-              }),
-              Box({
-                flexDirection: 'row',
-                columnGap: 'sm',
-                children: [
-                  Button({
-                    key: 'save-note',
-                    label: 'Save note',
-                    onPress: async () => {
-                      await handleNoteSubmit($, noteDraft)
-                    },
-                  }),
-                  Button({
-                    key: 'cancel-note',
-                    label: 'Cancel',
-                    plain: true,
-                    dimColor: true,
-                    onPress: () => {
-                      noteMode = false
-                      noteTargetId = null
-                      noteDraft = ''
-                      redraw()
-                    },
-                  }),
-                ],
-              }),
-            ],
-          }),
-        )
-      }
     }
 
     // Concise receipt + Undo beside it (previous claim & agent leaning stay calmly in the Log)
