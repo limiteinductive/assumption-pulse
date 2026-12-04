@@ -1,19 +1,28 @@
 import { expect, mock, test } from 'claude-code/testing'
 import {
-  ALTITUDES,
-  DIMENSIONS,
-  LENSES,
+  DIALECTIC_FOLLOWUP_OPERATOR,
+  DOWNVOTE_OP_COOLDOWN,
+  NON_SPEC_TERRITORIES,
+  OPERATORS,
+  SPEC_COOLDOWN_CARDS,
+  TERRITORIES,
   buildForkPrompt,
-  sampleCandidateLenses,
-  shouldAllowDecision,
+  commitSamplerResults,
+  sampleCardSlots,
+  updateOperatorWeight,
+  updateTerritoryWeight,
 } from '../hooks/ontology.js'
 import {
   MAX_QUEUE_SIZE,
   buildWhisper,
+  choiceLabel,
   enqueueCards,
+  extractDownvotedExamples,
+  extractFaultLines,
   formatLedgerForAgent,
   isBeliefCard,
   isDuplicateCard,
+  isNotableReaction,
   parseForkResponse,
   placeCardSlots,
   pruneStaleCards,
@@ -53,6 +62,7 @@ function setupBaseStubs(
     sessionIdRef = { value: 'sess-test-1' },
     initialStore = new Map<string, any>(),
     failStoreRead = false,
+    onPromptSubmit = null as ((e: any) => any) | null,
   } = {},
 ) {
   const clock = mock.clock(on, { now: 100_000 })
@@ -92,7 +102,9 @@ function setupBaseStubs(
   on('ui.panes', () => ({ value: openPlaced ? [{ id: 'assumption-pulse' }] : [] }))
   on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
-  on('prompt.submit', (_$: any, e: any) => ({ text: e.text, context: e.context }))
+  on('prompt.submit', (_$: any, e: any) =>
+    onPromptSubmit ? onPromptSubmit(e) : { text: e.text, context: e.context },
+  )
   return { clock, store, openCalls, focusCalls }
 }
 
@@ -103,12 +115,9 @@ function makeDecisionJson(overrides: Record<string, any> = {}) {
     poleA: 'Quick JSON file for now, revisit if multi-user',
     poleB: 'SQLite schema with migrations from day one',
     agentLeaning: 'A',
-    altitude: 'frame',
-    lens: 'durability-intent',
-    dimension: 'horizon',
     fingerprint: 'session storage durability',
-    grounding: 'Edit src/store.ts',
-    ifOther: 'introduce SQLite migrations in src/store.ts',
+    grounding: 'Storage durability trade-off',
+    ifOther: 'introduce SQLite migrations for storage',
     ...overrides,
   }
 }
@@ -126,41 +135,42 @@ function makeCardJson(overrides: Record<string, any> = {}) {
     claim,
     counterClaim,
     agentBets: 'claim',
-    altitude: 'frame',
-    lens: 'durability-intent',
-    dimension: 'horizon',
     fingerprint: 'session storage durability',
-    grounding: 'Edit src/store.ts',
-    ifOther: 'introduce SQLite migrations in src/store.ts',
+    grounding: 'Storage durability trade-off',
+    ifOther: 'introduce SQLite migrations for storage',
     ...overrides,
   }
 }
 
 // --- Pure unit tests ---
 
-test('ontology has 8 unique dimensions and 40 unique lenses', () => {
-  expect(DIMENSIONS).toHaveLength(8)
-  expect(LENSES).toHaveLength(40)
-  const dimIds = new Set(DIMENSIONS.map((d) => d.id))
-  const lensIds = new Set(LENSES.map((l) => l.id))
-  expect(dimIds.size).toBe(8)
-  expect(lensIds.size).toBe(40)
-  for (const l of LENSES) {
-    expect(dimIds.has(l.dimension)).toBe(true)
-  }
+test('ontology has 6 unique domain-general territories and 12 unique creative/dialectic operators', () => {
+  expect(TERRITORIES).toHaveLength(6)
+  expect(NON_SPEC_TERRITORIES).toHaveLength(5)
+  expect(OPERATORS).toHaveLength(12)
+  const terrIds = new Set(TERRITORIES.map((t) => t.id))
+  const opIds = new Set(OPERATORS.map((o) => o.id))
+  expect(terrIds.size).toBe(6)
+  expect(opIds.size).toBe(12)
+  expect(opIds.has(DIALECTIC_FOLLOWUP_OPERATOR.id)).toBe(false)
 })
 
-test('8-bag dimension & 3-bag altitude samplers never repeat consecutively across 50 refills', () => {
+test('orthogonal slot sampler sweeps territories & operators via commit loop, isolates reality-spec, and honors real weight frequencies', () => {
   let state: any = {
-    dimensionBag: [],
-    lastDimension: null,
-    altitudeBag: [],
-    lastAltitude: null,
-    lensCounts: {},
+    lastTerritory: null,
+    lastOperator: null,
+    territoryWeights: {},
+    operatorWeights: {},
+    operatorCooldowns: {},
+    specCooldown: 1,
+    forksSinceFollowup: 0,
+    followedFaultIds: [],
   }
-  let prevDim: string | null = null
-  let prevAlt: string | null = null
-  const seenAlts = new Set<string>()
+  let prevTerr: string | null = null
+  let nonSpecSinceSpec = 99
+  let specHits = 0
+  const seenTerritories = new Set<string>()
+  const seenOperators = new Set<string>()
 
   let seed = 42
   const rng = () => {
@@ -168,111 +178,249 @@ test('8-bag dimension & 3-bag altitude samplers never repeat consecutively acros
     return seed / 4294967296
   }
 
-  for (let batch = 0; batch < 50; batch += 1) {
-    const res = sampleCandidateLenses(state, { count: 3, highTension: batch % 2 === 1, rng })
-    expect(res.lenses).toHaveLength(3)
-    const batchDims = res.lenses.map((l) => l.dimension)
-    expect(new Set(batchDims).size).toBe(3)
-    if (prevDim !== null) {
-      expect(batchDims[0]).not.toBe(prevDim)
+  // Test the REAL production sampleCardSlots -> commitSamplerResults loop across 80 batches
+  for (let batch = 0; batch < 80; batch += 1) {
+    const res = sampleCardSlots(state, { count: 2, highTension: batch % 2 === 1, rng })
+    const hasSpec = res.slots.some((s) => s.territory.id === 'reality-spec')
+    // Dedicated 1-slot reality-spec probe: NEVER mixed with non-spec slots
+    if (hasSpec) {
+      expect(res.slots).toHaveLength(1)
+    } else {
+      expect(res.slots).toHaveLength(2)
     }
-    if (prevAlt !== null) {
-      expect(res.altitude.id).not.toBe(prevAlt)
+    const batchTerrs = res.slots.map((s) => s.territory.id)
+    const batchOps = res.slots.map((s) => s.operator.id)
+    expect(new Set(batchTerrs).size).toBe(res.slots.length)
+    expect(new Set(batchOps).size).toBe(res.slots.length)
+    if (prevTerr !== null) {
+      expect(batchTerrs[0]).not.toBe(prevTerr)
     }
-    seenAlts.add(res.altitude.id)
-    if (batch % 2 === 1) {
-      for (const l of res.lenses) {
-        expect(l.tension).toBe('high')
+
+    for (const s of res.slots) {
+      seenTerritories.add(s.territory.id)
+      seenOperators.add(s.operator.id)
+      if (s.territory.id === 'reality-spec') {
+        expect(nonSpecSinceSpec).toBeGreaterThanOrEqual(SPEC_COOLDOWN_CARDS)
+        expect(s.operator.specCompatible).toBe(true)
+        nonSpecSinceSpec = 0
+        specHits += 1
+      } else {
+        nonSpecSinceSpec += 1
       }
     }
-    prevDim = batchDims[batchDims.length - 1]
-    prevAlt = res.altitude.id
-    state = res.nextState
+
+    const accepted = res.slots.map((s) => ({ territory: s.territory.id, operator: s.operator.id }))
+    prevTerr = batchTerrs[batchTerrs.length - 1]
+    state = commitSamplerResults(state, res, accepted)
   }
-  expect(seenAlts.size).toBe(ALTITUDES.length)
+
+  expect(seenTerritories.size).toBe(TERRITORIES.length)
+  expect(seenOperators.size).toBe(OPERATORS.length)
+  expect(specHits).toBeGreaterThan(0)
+  expect(specHits).toBeLessThanOrEqual(25)
+
+  // Weighted frequency check: weight=2.0 territory must be drawn MUCH more often than weight=0.25
+  let wState: any = {
+    territoryWeights: { 'craft-taste': 2.0, 'wild-card': 0.25 },
+    specCooldown: 999,
+  }
+  const counts: Record<string, number> = {}
+  for (let i = 0; i < 600; i += 1) {
+    const res = sampleCardSlots(wState, { count: 1, rng })
+    const tid = res.slots[0].territory.id
+    counts[tid] = (counts[tid] ?? 0) + 1
+    wState = commitSamplerResults(wState, res, [{ territory: tid, operator: res.slots[0].operator.id }])
+  }
+  expect(counts['craft-taste']).toBeGreaterThan((counts['wild-card'] ?? 0) * 3)
+
+  // commitSamplerResults does NOT burn cooldowns when 0 cards are accepted
+  const beforeEmpty = {
+    lastTerritory: 'human-time',
+    lastOperator: 'subtraction',
+    territoryWeights: {},
+    operatorWeights: {},
+    specCooldown: 2,
+    forksSinceFollowup: 1,
+    followedFaultIds: [],
+  }
+  const sampled = sampleCardSlots(beforeEmpty, { count: 2, rng })
+  const afterEmpty = commitSamplerResults(beforeEmpty, sampled, [])
+  expect(afterEmpty.lastTerritory).toBe('human-time')
+  expect(afterEmpty.specCooldown).toBe(2)
+
+  // Adaptive weighting clamps cleanly for both territory and operator weights
+  let weights: Record<string, number> = {}
+  for (let i = 0; i < 10; i += 1) weights = updateTerritoryWeight(weights, 'reality-spec', 'downvote')
+  expect(weights['reality-spec']).toBe(0.25)
+  for (let i = 0; i < 10; i += 1) weights = updateTerritoryWeight(weights, 'craft-taste', 'boost')
+  expect(weights['craft-taste']).toBe(2.0)
+
+  let opWeights: Record<string, number> = {}
+  for (let i = 0; i < 10; i += 1) opWeights = updateOperatorWeight(opWeights, 'tone-and-density', 'downvote')
+  expect(opWeights['tone-and-density']).toBe(0.15)
+
+  // Dialectic follow-up triggers after 2 forks when an unfollowed non-spec fault line exists
+  const flState = { ...beforeEmpty, forksSinceFollowup: 2 }
+  const withFl = sampleCardSlots(flState, {
+    count: 2,
+    faultLines: [{ id: 'c-7', territory: 'craft-taste', summary: 'Quiet tool over smart coach', reaction: 'diverged', note: '' }],
+    rng,
+  })
+  expect(withFl.slots.some((s) => s.operator.id === DIALECTIC_FOLLOWUP_OPERATOR.id)).toBe(true)
+  expect(withFl.nextState.followedFaultIds).toContain('c-7')
 })
 
-test('parseForkResponse enforces belief declarative claims, rejects surface questions and blocked decisions', () => {
-  const raw = JSON.stringify({
+test('parseForkResponse enforces strict slots, validates both sides & poles, blocks object metaphors without false positives, and caps spec clusters', () => {
+  const abstractSlots = [
+    { slotIndex: 1, territory: TERRITORIES[0], operator: OPERATORS[4], preferredKind: 'decision' }, // craft-taste / tone-and-density
+    { slotIndex: 2, territory: TERRITORIES[1], operator: OPERATORS[0], preferredKind: 'belief' }, // quality-bar / good-vs-passable
+  ]
+
+  // Rejects: reality-spec drift, spec cliché on claim, raw path on counterClaim, object-metaphor pole, wrong operator on belief slot
+  const driftRaw = JSON.stringify({
+    cards: [
+      {
+        slot: 1,
+        kind: 'belief',
+        territory: 'reality-spec',
+        operator: 'first-principles',
+        claim: 'Your gym has weak cellular signal in the basement.',
+        counterClaim: 'Your gym has strong Wi-Fi throughout the floor.',
+        agentBets: 'claim',
+        grounding: 'Gym connectivity',
+        ifOther: 'add offline queue',
+      },
+      {
+        slot: 2,
+        kind: 'belief',
+        territory: 'quality-bar',
+        operator: 'good-vs-passable',
+        claim: 'You train at three gyms, so the app needs multi-gym switching.',
+        counterClaim: 'You train at one gym, so a single profile is enough.',
+        agentBets: 'claim',
+        grounding: 'Gym locations',
+        ifOther: 'remove gym switcher',
+      },
+      {
+        slot: 2,
+        kind: 'belief',
+        territory: 'quality-bar',
+        operator: 'good-vs-passable',
+        claim: 'Keeping startup fast matters more than caching everything.',
+        counterClaim: 'Patch src/cache.ts to keep warm startup state on disk.',
+        agentBets: 'claim',
+        grounding: 'Startup latency',
+        ifOther: 'prioritize disk cache',
+      },
+      {
+        slot: 1,
+        kind: 'decision',
+        territory: 'craft-taste',
+        operator: 'tone-and-density',
+        title: 'How should the interface feel?',
+        poleA: "A ship's logbook: quiet, weathered, and minimal.",
+        poleB: 'A car odometer: silently counting without commentary.',
+        agentLeaning: 'unknown',
+        grounding: 'Tone check',
+        ifOther: 'change tone',
+      },
+      {
+        slot: 2,
+        kind: 'decision',
+        territory: 'quality-bar',
+        operator: 'rival-approach',
+        title: 'Hijacking a belief-only slot with a decision',
+        poleA: 'Option one',
+        poleB: 'Option two',
+        agentLeaning: 'unknown',
+        grounding: 'Slot mismatch',
+        ifOther: 'change approach',
+      },
+      {
+        slot: 1,
+        kind: 'decision',
+        territory: 'craft-taste',
+        operator: 'tone-and-density',
+        title: 'How active should guidance be during use?',
+        poleA: 'Quiet and minimal — show only the next action, never like a stock Next.js template.',
+        poleB: 'Proactive and explicit — surface suggestions and trade-offs unprompted.',
+        agentLeaning: 'unknown',
+        fingerprint: 'guidance tone density',
+        grounding: 'Choosing interaction register',
+        ifOther: 'shift visual density and guidance tone',
+      },
+      {
+        slot: 2,
+        kind: 'belief',
+        territory: 'quality-bar',
+        operator: 'good-vs-passable',
+        claim: 'The last scene needs silence so it can breathe, and users are half-asleep, so it should whisper rather than shout.',
+        counterClaim: 'Closing with a crisp summary beats leaving the ending quiet and open.',
+        agentBets: 'claim',
+        fingerprint: 'ending pacing tone',
+        grounding: 'Defining a strong ending',
+        ifOther: 'tighten closing summary',
+      },
+    ],
+  })
+
+  const parsedStrict = parseForkResponse(driftRaw, { assignedSlots: abstractSlots, allowDecision: true })
+  expect(parsedStrict).toHaveLength(2)
+  expect(parsedStrict[0].kind).toBe('decision')
+  expect(parsedStrict[0].territory).toBe('craft-taste')
+  expect(parsedStrict[0].operator).toBe('tone-and-density')
+  expect(parsedStrict[1].kind).toBe('belief')
+  expect(parsedStrict[1].territory).toBe('quality-bar')
+  expect(parsedStrict[1].operator).toBe('good-vs-passable')
+
+  // Rejects surface questions and trivial "not" negation copy
+  const edgeRaw = JSON.stringify({
     cards: [
       {
         kind: 'belief',
         claim: 'Should Restore jump to the Queue tab?',
         counterClaim: 'Stay on Log tab after Restore.',
         agentBets: 'claim',
-        lens: 'taste-ergonomics',
-        grounding: 'handleRestore in register.js',
+        grounding: 'Restore UX',
         ifOther: 'keep Log tab active',
       },
-      {
-        kind: 'decision',
-        title: 'Tab jump after Restore',
-        poleA: 'Jump to Queue',
-        poleB: 'Stay in Log',
-        agentLeaning: 'A',
-        lens: 'taste-ergonomics',
-        grounding: 'handleRestore in register.js',
-        ifOther: 'stay in Log tab',
-      },
-      {
-        kind: 'belief',
-        claim: 'Restoring a skipped card is a rare one-off action, not batch triage.',
-        counterClaim: 'Users will routinely batch-restore several archived cards in one sitting.',
-        agentBets: 'claim',
-        altitude: 'behavior',
-        lens: 'human-mental-model',
-        grounding: 'handleRestore switches activeTab to queue',
-        ifOther: 'stay on Log tab with a toast so batch restore works smoothly',
-      },
-    ],
-  })
-
-  const beliefsOnly = parseForkResponse(raw, { allowDecision: false })
-  expect(beliefsOnly).toHaveLength(1)
-  expect(isBeliefCard(beliefsOnly[0])).toBe(true)
-  expect(beliefsOnly[0].altitude).toBe('behavior')
-  expect(beliefsOnly[0].title).toContain('rare one-off action')
-
-  const withDecision = parseForkResponse(raw, { allowDecision: true })
-  expect(withDecision).toHaveLength(2)
-  expect(withDecision[0].kind).toBe('decision')
-  expect(withDecision[1].kind).toBe('belief')
-
-  // Reject trivial "not" negation copy, cap decisions at 1 per fork, strict agentBets
-  const edgeRaw = JSON.stringify({
-    cards: [
       {
         kind: 'belief',
         claim: 'Analysts run the export weekly for reporting.',
         counterClaim: 'Analysts do not run the export weekly for reporting.',
         agentBets: 'claim',
-        lens: 'human-mental-model',
-        grounding: 'scripts/export.ts',
+        grounding: 'Export cadence',
         ifOther: 'optimize export runtime',
       },
       {
         kind: 'belief',
-        claim: 'How users triage cards matters more than visual polish.',
-        counterClaim: 'Visual polish matters more than triage speed here.',
+        claim: 'How people triage cards matters more than visual ornament.',
+        counterClaim: 'Visual craft matters more than raw triage speed here.',
         agentBets: 'typo-value',
-        lens: 'priority-weights',
-        grounding: 'hooks/register.js',
+        grounding: 'Side-pane aesthetic balance',
         ifOther: 'prioritize layout polish',
       },
     ],
   })
   const edgeParsed = parseForkResponse(edgeRaw, { allowDecision: true })
   expect(edgeParsed).toHaveLength(1)
-  expect(edgeParsed[0].title).toContain('How users triage')
+  expect(edgeParsed[0].title).toContain('How people triage')
   expect(edgeParsed[0].agentLeaning).toBe('unknown')
 
+  // Allows up to 2 decision cards when 2 decision slots were dealt; caps at 1 otherwise
+  const twoDecisionSlots = [
+    { slotIndex: 1, territory: TERRITORIES[0], operator: OPERATORS[4], preferredKind: 'decision' },
+    { slotIndex: 2, territory: TERRITORIES[4], operator: OPERATORS[6], preferredKind: 'decision' },
+  ]
   const twoDecisions = JSON.stringify({
     cards: [
-      makeDecisionJson({ title: 'Decision One', fingerprint: 'dec one', ifOther: 'do one' }),
-      makeDecisionJson({ title: 'Decision Two', fingerprint: 'dec two', ifOther: 'do two' }),
+      makeDecisionJson({ slot: 1, territory: 'craft-taste', operator: 'tone-and-density', title: 'Register One', fingerprint: 'dec one', ifOther: 'do one' }),
+      makeDecisionJson({ slot: 2, territory: 'wild-card', operator: 'rival-approach', title: 'Approach Two', fingerprint: 'dec two', ifOther: 'do two' }),
     ],
   })
+  expect(parseForkResponse(twoDecisions, { assignedSlots: twoDecisionSlots, allowDecision: true })).toHaveLength(2)
   expect(parseForkResponse(twoDecisions, { allowDecision: true })).toHaveLength(1)
+  expect(parseForkResponse(twoDecisions, { assignedSlots: twoDecisionSlots, allowDecision: false })).toHaveLength(0)
 
   // Symmetric dedupe catches repeated belief even when counterClaim was displayed
   const coveredFlipped = [
@@ -294,6 +442,20 @@ test('parseForkResponse enforces belief declarative claims, rejects surface ques
         ifOther: 'completely different consequence',
       },
       coveredFlipped,
+    ),
+  ).toBe(true)
+
+  // Cluster-saturation guard blocks back-to-back reality-spec cards using chronological history
+  expect(
+    isDuplicateCard(
+      {
+        territory: 'reality-spec',
+        title: 'Plates are labeled in pounds rather than kilograms.',
+        fingerprint: 'gym plate units',
+        ifOther: 'default input to pounds',
+      },
+      [{ territory: 'craft-taste', fingerprint: 'unrelated', ifOther: 'other' }],
+      { chronologicalHistory: [{ territory: 'reality-spec', fingerprint: 'offline gym wifi', ifOther: 'add local storage' }] },
     ),
   ).toBe(true)
 })
@@ -333,11 +495,9 @@ test('PRD polarity balancing flips belief claim vs counterClaim cleanly without 
     expect(slots[i] === slots[i - 1] && slots[i - 1] === slots[i - 2]).toBe(false)
   }
   expect(prd.beliefsSinceDecision).toBe(8)
-  expect(shouldAllowDecision({ beliefsSinceDecision: 2 }, () => 0)).toBe(false)
-  expect(shouldAllowDecision({ beliefsSinceDecision: 5 }, () => 0.5)).toBe(true)
 })
 
-test('parseForkResponse drops boilerplate with trailing-period prose, rejects invented lenses, and dedupes by ifOther', () => {
+test('parseForkResponse drops ungrounded boilerplate, rejects unassigned territories, and dedupes by ifOther', () => {
   const raw =
     '```json\n' +
     JSON.stringify({
@@ -347,8 +507,7 @@ test('parseForkResponse drops boilerplate with trailing-period prose, rejects in
           poleA: 'Wrap everything in try/catch',
           poleB: 'Let exceptions crash',
           agentLeaning: 'A',
-          lens: 'failure-experience',
-          dimension: 'values',
+          territory: 'premise-essence',
           fingerprint: 'error handling',
           grounding: 'General best practice.',
           ifOther: 'remove try/catch blocks',
@@ -358,27 +517,27 @@ test('parseForkResponse drops boilerplate with trailing-period prose, rejects in
           poleA: 'Treat as one-off migration hack to delete after import',
           poleB: 'Build reusable importer with schema checks for repeat runs',
           agentLeaning: 'A',
-          lens: 'made-up-lens-id',
-          dimension: 'made-up-dim',
+          territory: 'human-time',
+          operator: 'rival-approach',
           fingerprint: 'csv importer durability',
-          grounding: 'scripts/import-csv.ts',
-          ifOther: 'add reusable CLI flags and schema validation to scripts/import-csv.ts',
+          grounding: 'One-off import vs reusable tool',
+          ifOther: 'add reusable CLI flags and schema validation to importer',
         },
       ],
     }) +
     '\n```'
 
-  const parsed = parseForkResponse(raw, { fallbackLens: LENSES[0] })
+  const parsed = parseForkResponse(raw)
   expect(parsed).toHaveLength(1)
   expect(parsed[0].title).toBe('CSV importer lifespan')
-  expect(parsed[0].lens).toBe(LENSES[0].id)
-  expect(parsed[0].dimension).toBe(LENSES[0].dimension)
+  expect(parsed[0].territory).toBe('human-time')
+  expect(parsed[0].operator).toBe('rival-approach')
 
   const nearDup = {
     ...parsed[0],
     title: 'Completely different headline',
     fingerprint: 'unrelated tag',
-    ifOther: 'add reusable CLI flags and schema validation to scripts/import-csv.ts',
+    ifOther: 'add reusable CLI flags and schema validation to importer',
   }
   expect(isDuplicateCard(nearDup, parsed)).toBe(true)
 })
@@ -473,29 +632,56 @@ test('queue cap, staleness expiry, rotateJsonl newline boundary, and ledger scop
   expect(skippedSummary).toContain('delegated')
 })
 
-test('buildForkPrompt includes durability triad, compact catalog, and fast-answer instruction', () => {
-  const prompt = buildForkPrompt({
-    recentEvents: ['Edit src/auth.ts'],
-    coveredItems: [{ fingerprint: 'jwt statelessness', ifOther: 'switch to server sessions' }],
-    suggestedLenses: [{ id: 'durability-intent', dimension: 'horizon', probe: 'What lifespan tier?' }],
+test('buildForkPrompt uses compact topic tags (no verbatim sentence leak), detaches abstract forks, and supports clean-room mode', () => {
+  const abstractSlots = [
+    { slotIndex: 1, territory: TERRITORIES[0], operator: OPERATORS[4], preferredKind: 'decision' },
+    { slotIndex: 2, territory: TERRITORIES[3], operator: OPERATORS[5], preferredKind: 'belief' },
+  ]
+  const abstractPrompt = buildForkPrompt({
+    slots: abstractSlots,
+    recentEvents: ['Edit src/auth.ts', 'Bash gradle assembleDebug'],
+    coveredItems: [
+      {
+        fingerprint: 'jwt statelessness',
+        claim: 'Your gym has reliable Wi-Fi, so online sync is fine.',
+        ifOther: 'switch to server sessions',
+      },
+    ],
     highTension: true,
     reason: 'tool-interval',
   })
-  expect(prompt).toContain('minimal deliberation')
-  expect(prompt).toContain('EXCAVATE ONE LEVEL DEEPER')
-  expect(prompt).toContain('USER-JUDGEABLE ONLY')
-  expect(prompt).toContain('MUTUALLY EXCLUSIVE & EXHAUSTIVE')
-  expect(prompt).toContain('Valid lens ids by dimension:')
-  expect(prompt).toContain('pragmatic shortcut')
-  expect(prompt).toContain('[jwt statelessness] (if wrong: switch to server sessions)')
-  expect(prompt).toContain('Tension boost')
+  expect(abstractPrompt).toContain('Step back from the last tool call')
+  expect(abstractPrompt).not.toContain('Edit src/auth.ts')
+  expect(abstractPrompt).not.toContain('Valid lens ids')
+  expect(abstractPrompt).toContain('jwt statelessness')
+  expect(abstractPrompt).not.toContain('Your gym has reliable Wi-Fi')
+  expect(abstractPrompt).toContain('pragmatic shortcut')
+  expect(abstractPrompt).toContain('Tension boost')
+  expect(abstractPrompt).toContain('PLAIN, DIRECT VOICE')
+  expect(abstractPrompt).toContain('{"cards":[')
 
-  // Decision-enabled prompt also wraps in {"cards":[...]} envelope
-  const withDecPrompt = buildForkPrompt({
-    suggestedLenses: [{ id: 'durability-intent', dimension: 'horizon', probe: 'What lifespan tier?' }],
-    allowDecision: true,
+  // Reality-spec slot DOES include recentEvents
+  const specPrompt = buildForkPrompt({
+    slots: [{ slotIndex: 1, territory: TERRITORIES[5], operator: OPERATORS[9], preferredKind: 'belief' }],
+    recentEvents: ['Edit src/auth.ts'],
   })
-  expect(withDecPrompt).toContain('{"cards":[')
+  expect(specPrompt).toContain('Edit src/auth.ts')
+
+  // Clean-room mode feeds ONLY userIntentArc + faultLines + downvotedExamples (zero raw tool traces)
+  const cleanPrompt = buildForkPrompt({
+    slots: abstractSlots,
+    recentEvents: ['Edit src/SecretImpl.kt'],
+    userIntentArc: ['User: Build a deeply personal lifting companion that feels calm and fast'],
+    faultLines: [{ territory: 'craft-taste', summary: 'Quiet mode over active prompts', reaction: 'user chose this pole', note: 'hate clutter' }],
+    downvotedExamples: [{ territory: 'craft-taste', operator: 'tone-and-density', title: 'Cheesy metaphor question', note: 'too poetic' }],
+    isCleanRoom: true,
+  })
+  expect(cleanPrompt).toContain('Session goals (detached from low-level execution steps):')
+  expect(cleanPrompt).toContain('deeply personal lifting companion')
+  expect(cleanPrompt).toContain('hate clutter')
+  expect(cleanPrompt).toContain('Questions the user downvoted')
+  expect(cleanPrompt).toContain('too poetic')
+  expect(cleanPrompt).not.toContain('SecretImpl.kt')
 })
 
 // --- Full Mod integration & regression tests ---
@@ -607,11 +793,10 @@ test('always-open Note on card 2 after answering card 1 attaches to card 2 (not 
   await ui.input({ key: noteField.key, text: 'partial draft', kind: 'change' })
   // Trigger a redraw via turn.start — draft survives
   await $.turn.start({ turnId: 't-redraw' })
-  // Submitting via Enter persists pendingNote onto Card Two and keeps Card Two visible
-  await ui.input({ key: noteField.key, text: 'only for card two' })
+  // Updating the draft and picking a stance carries the note into the ledger
+  await ui.input({ key: noteField.key, text: 'only for card two', kind: 'change' })
   expect(await ui.find({ type: 'Text', text: /Card Two/ })).toBeDefined()
 
-  // Picking a stance carries the note into the ledger
   await clock.advance(400)
   await ui.press({ key: 'pick-idk' })
   await ui.unmount()
@@ -1435,8 +1620,8 @@ test('session.state busy keeps probes firing every <= 5s with low-effort fork an
 
   // Should have fired at t=0, t=5s, t=10s (>= 3 probes within 11s)
   expect(seenEfforts.length).toBeGreaterThanOrEqual(3)
-  expect(seenEfforts[0]).toBe('low')
-  expect(seenEfforts[1]).toBe('low')
+  expect(seenEfforts[0]).toBe('medium')
+  expect(seenEfforts[1]).toBe('medium')
   expect(seenEfforts[2]).toBeUndefined()
 
   // Transition to idle -> stops probing
@@ -1517,4 +1702,462 @@ test('macOS Dictate compiles helper once, streams speech into Note box, and send
     scope: 'notable',
   })
   expect(ledger.result).toContain('Prefer wireless APK link over USB')
+})
+
+test('unknown-leaning taste choices and standalone Note answers are notable, whispered, and extracted as fault lines', () => {
+  const tasteDecision = {
+    kind: 'decision',
+    id: 'c-taste',
+    title: 'What physical object should this feel like?',
+    poleA: 'Battered pocket notebook — raw, silent, zero chrome',
+    poleB: 'Calm collaborator beside you — adaptive and alive',
+    agentLeaning: 'unknown',
+    answer: 'A',
+    note: '',
+    territory: 'craft-taste',
+    operator: 'alien-analogy',
+    grounding: 'Emotional DNA of the tool',
+    whisperConsumed: false,
+  }
+  expect(isNotableReaction(tasteDecision)).toBe(true)
+  const w1 = buildWhisper([tasteDecision])
+  expect(w1).not.toBeNull()
+  expect(w1!.text).toContain('Battered pocket notebook')
+
+  const openBelief = {
+    kind: 'belief',
+    id: 'c-meta',
+    title: 'You want Claude to pitch bold unasked pivots mid-build.',
+    oppositeClaim: 'You want disciplined execution on the current plan.',
+    agentLeaning: 'unknown',
+    answer: 'B',
+    note: '',
+    territory: 'premise-essence',
+    operator: 'meta-mirror',
+    grounding: 'Collaboration mode',
+    whisperConsumed: false,
+  }
+  expect(isNotableReaction(openBelief)).toBe(true)
+  const w2 = buildWhisper([openBelief])
+  expect(w2!.text).toContain('favors: "You want disciplined execution on the current plan."')
+
+  const standaloneNote = {
+    ...openBelief,
+    id: 'c-note',
+    answer: 'note',
+    note: 'Pitch bold pivots at milestones, not mid-refactor',
+  }
+  expect(choiceLabel(standaloneNote)).toBe('Note')
+  expect(isNotableReaction(standaloneNote)).toBe(true)
+  const w3 = buildWhisper([standaloneNote])
+  expect(w3!.text).toContain('Pitch bold pivots at milestones, not mid-refactor')
+
+  const fls = extractFaultLines([tasteDecision, openBelief, standaloneNote], { limit: 4 })
+  expect(fls).toHaveLength(3)
+  expect(fls[0].id).toBe('c-note')
+  expect(fls[1].id).toBe('c-meta')
+  expect(fls[2].id).toBe('c-taste')
+})
+
+test('Queue Note Send submits standalone note response (empty Enter ignored), whispers to Claude, and supports Undo', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', () => ({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({
+        cards: [
+          makeCardJson({
+            claim: 'Calm visual restraint beats feature density on every screen.',
+            counterClaim: 'Dense live telemetry beats sparse minimalism here.',
+            agentBets: 'unknown',
+            fingerprint: 'visual restraint vs density',
+            ifOther: 'increase visual density',
+          }),
+          makeCardJson({
+            claim: 'An essay succeeds only if smart skeptics pause to rethink.',
+            counterClaim: 'An essay succeeds when allies share its core framing.',
+            agentBets: 'unknown',
+            fingerprint: 'essay quality bar',
+            ifOther: 'sharpen shareable thesis',
+          }),
+        ],
+      }),
+    },
+  }))
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  const noteField: any = await ui.find({ type: 'Input' })
+  expect(noteField.props?.submitLabel).toBe('Send')
+
+  // Empty submit does NOT consume the card
+  await ui.input({ key: noteField.key, text: '   ' })
+  expect(await ui.find({ type: 'Text', text: /1 of 2/ })).toBeDefined()
+
+  // Non-empty submit sends standalone note answer and advances to card 2
+  await ui.input({ key: noteField.key, text: 'Minimal during effort, dense during weekly review' })
+  expect(await ui.find({ type: 'Text', text: /Answered "Note"/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /smart skeptics|allies share/ })).toBeDefined()
+  await ui.unmount()
+
+  // Whisper delivers the standalone note to Claude at the next tool boundary
+  const toolRes = await $.tool.call({ tool: 'Read', file_path: 'src/theme.ts' })
+  expect(Array.isArray(toolRes.context)).toBe(true)
+  expect(toolRes.context[0]).toContain('Minimal during effort, dense during weekly review')
+})
+
+test('detached clean-room $.model.complete fires for non-spec probes with zero raw tool diffs and keeps UI quiet', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  const completePrompts: string[] = []
+  let forkCalls = 0
+
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.complete', (_$: any, e: any) => {
+    completePrompts.push(e.prompt)
+    return {
+      value: {
+        isAnswered: true,
+        text: JSON.stringify({
+          cards: [
+            makeCardJson({
+              claim: 'A great draft leaves smart skeptics uneasy instead of preaching to allies.',
+              counterClaim: 'A great draft equips allies with crisp language they immediately quote.',
+              agentBets: 'unknown',
+              fingerprint: 'skeptics vs allies quality',
+              grounding: 'Defining what makes the essay extraordinary',
+              ifOther: 'shift argument framing toward sharable slogans',
+            }),
+          ],
+        }),
+      },
+    }
+  })
+  on('model.fork', () => {
+    forkCalls += 1
+    return { value: { isAnswered: true, text: JSON.stringify({ cards: [] }) } }
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.prompt.submit({ text: 'Help me write an investigative essay on AI coding habits' })
+  await $.turn.start({ turnId: 't-essay' })
+  await $.tool.call({ tool: 'Edit', file_path: 'drafts/internal_scratch_file.md' })
+  await clock.settle()
+
+  // Clean-room complete should have handled the non-spec probe without leaking raw file paths
+  expect(completePrompts.length).toBeGreaterThanOrEqual(1)
+  expect(completePrompts[0]).toContain('Session goals (detached from low-level execution steps):')
+  expect(completePrompts[0]).toContain('investigative essay on AI coding habits')
+  expect(completePrompts[0]).not.toContain('internal_scratch_file.md')
+  expect(forkCalls).toBe(0)
+
+  // Quiet UI: no territory/operator eyebrow clutter rendered inside the card
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /smart skeptics|allies/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Taste & Experience|Quality Bar|Alternative Angle/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Queue UI regression: all 8 controls + hotkeys on belief & decision cards, plus wrapping A./B. decision poles', async ($, on) => {
+  const seededStore = new Map<string, any>([
+    [
+      'ledger:sess-controls',
+      {
+        pending: [
+          {
+            id: 'c-belief',
+            kind: 'belief',
+            title: 'Prefer concise summaries over full transcripts.',
+            claim: 'Prefer concise summaries over full transcripts.',
+            counterClaim: 'Prefer full detailed logs even when long.',
+            oppositeClaim: 'Prefer full detailed logs even when long.',
+            poleA: 'Agree',
+            poleB: 'Disagree',
+            agentLeaning: 'A',
+            territory: 'craft-taste',
+            operator: 'good-vs-passable',
+            grounding: 'Output verbosity preference',
+            fingerprint: 'summary verbosity',
+            ifOther: 'expand output detail',
+            createdTurn: 0,
+            createdStep: 0,
+            createdAt: 100_000,
+          },
+          {
+            id: 'c-decision',
+            kind: 'decision',
+            title: 'How active should guidance feel during a workout?',
+            poleA: 'Quiet and minimal — show only the next set and stay out of the way until asked.',
+            poleB: 'Proactive and explicit — surface coaching suggestions and adjustments automatically.',
+            agentLeaning: 'unknown',
+            territory: 'craft-taste',
+            operator: 'tone-and-density',
+            grounding: 'Interaction density choice',
+            fingerprint: 'guidance density choice',
+            ifOther: 'adjust guidance level',
+            createdTurn: 0,
+            createdStep: 0,
+            createdAt: 100_000,
+          },
+        ],
+        answered: [],
+        covered: [],
+      },
+    ],
+  ])
+  setupBaseStubs(on, { sessionIdRef: { value: 'sess-controls' }, initialStore: seededStore })
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+
+  // Belief card: all 8 response controls + exact hotkeys + "Don't care"
+  const checkBtn = async (key: string, hotkey: string, label: string) => {
+    const btn: any = await ui.find({ key })
+    expect(btn).toBeDefined()
+    expect(btn.props?.hotkey).toBe(hotkey)
+    expect(btn.props?.label).toBe(label)
+  }
+  await checkBtn('pick-a', 'a', 'Agree')
+  await checkBtn('pick-b', 'b', 'Disagree')
+  await checkBtn('pick-depends', 'd', 'Mixed')
+  await checkBtn('pick-idk', 'k', "Don't know")
+  await checkBtn('pick-delegate', 'y', "Don't care")
+  await checkBtn('pick-unclear', 'q', 'Unclear')
+  await checkBtn('pick-skip', 's', 'Skip')
+  await checkBtn('pick-downvote', 'x', '👎')
+
+  // Navigate to decision card: wrapping A./B. Text lines + Option A/B + "You choose"
+  await ui.press({ key: 'nav-next' })
+  expect(await ui.find({ type: 'Text', text: /^A\. Quiet and minimal/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^B\. Proactive and explicit/ })).toBeDefined()
+  await checkBtn('pick-a', 'a', 'Option A')
+  await checkBtn('pick-b', 'b', 'Option B')
+  await checkBtn('pick-depends', 'd', 'Depends')
+  await checkBtn('pick-idk', 'k', "Don't know")
+  await checkBtn('pick-delegate', 'y', 'You choose')
+  await checkBtn('pick-unclear', 'q', 'Unclear')
+  await checkBtn('pick-skip', 's', 'Skip')
+  await checkBtn('pick-downvote', 'x', '👎')
+  await ui.unmount()
+})
+
+test('downvote (👎) is silent to Claude, dampens territory & operator, feeds buildForkPrompt negative examples, and is restorable', async ($, on) => {
+  const { clock, store } = setupBaseStubs(on)
+  const seenPrompts: string[] = []
+  let probeIdx = 0
+
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', (_$: any, e: any) => {
+    seenPrompts.push(e.prompt)
+    probeIdx += 1
+    if (probeIdx === 1) {
+      return {
+        value: {
+          isAnswered: true,
+          text: JSON.stringify({
+            cards: [
+              makeCardJson({
+                claim: 'This should feel dramatically theatrical on every click.',
+                counterClaim: 'This should stay calm and understated on every click.',
+                fingerprint: 'theatrical click style',
+                ifOther: 'tone down animations',
+              }),
+            ],
+          }),
+        },
+      }
+    }
+    return { value: { isAnswered: true, text: JSON.stringify({ cards: [] }) } }
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  const noteField: any = await ui.find({ type: 'Input' })
+  await ui.input({ key: noteField.key, text: 'Way too dramatic phrasing', kind: 'change' })
+  await clock.advance(400)
+  await ui.press({ key: 'pick-downvote' })
+  expect(await ui.find({ type: 'Text', text: /Answered "Downvoted"/ })).toBeDefined()
+
+  // Silent to Claude: NO whisper on tool boundary
+  const toolRes = await $.tool.call({ tool: 'Read', file_path: 'src/app.ts' })
+  expect(toolRes.context).toBeUndefined()
+
+  // Next probe receives the downvoted example + note under avoidance block
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+  expect(seenPrompts[1]).toContain('Questions the user downvoted')
+  expect(seenPrompts[1]).toContain('Way too dramatic phrasing')
+
+  // Persisted samplerState dampened territory & operator weights and set operator cooldown
+  const saved = store.get('ledger:sess-test-1')
+  const terrVals = Object.values(saved.samplerState.territoryWeights) as number[]
+  const opVals = Object.values(saved.samplerState.operatorWeights) as number[]
+  const cdVals = Object.values(saved.samplerState.operatorCooldowns) as number[]
+  expect(terrVals.some((w) => w < 0.7)).toBe(true)
+  expect(opVals.some((w) => w < 0.5)).toBe(true)
+  expect(cdVals.some((c) => c === DOWNVOTE_OP_COOLDOWN)).toBe(true)
+
+  // Restorable from Log
+  await ui.press({ key: 'tab-log' })
+  expect(await ui.find({ type: 'Text', text: /Downvoted/ })).toBeDefined()
+  const restoreBtn: any = await ui.find({ type: 'Button', text: 'Restore' })
+  expect(restoreBtn).toBeDefined()
+  await ui.press({ key: restoreBtn.key })
+  expect(await ui.find({ key: 'pick-a' })).toBeDefined()
+  await ui.unmount()
+
+  expect(extractDownvotedExamples([])).toEqual([])
+})
+
+test('review regressions: /assumptions clear invalidates late manual probe, subagent pull preserves whisper, Send->Undo restores note, and blank Log note save is refused', async ($, on) => {
+  const sessionIdRef = { value: 'sess-reg-1' }
+  let resolveManualFork: ((v: any) => void) | null = null
+  let resolvePendingPrompt: ((v: any) => void) | null = null
+  let holdPrompt = false
+  let dropPrompt = false
+
+  const { clock } = setupBaseStubs(on, {
+    sessionIdRef,
+    onPromptSubmit: (e: any) => {
+      if (dropPrompt) return { drop: 'rejected' }
+      if (holdPrompt) {
+        return new Promise((resolve) => {
+          resolvePendingPrompt = () => resolve({ text: e.text, context: e.context })
+        })
+      }
+      return { text: e.text, context: e.context }
+    },
+  })
+
+  on('tool.call', () => ({ result: 'ok' }))
+  on('model.fork', () => {
+    return new Promise((resolve) => {
+      resolveManualFork = resolve
+    })
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+
+  // 1. /assumptions clear invalidates an in-flight manual probe so late reply never repopulates queue
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+  expect(resolveManualFork).not.toBeNull()
+  await $.command.run({ command: 'assumptions', args: 'clear' })
+  resolveManualFork!({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({ cards: [makeCardJson({ claim: 'Late zombie card after clear.' })] }),
+    },
+  })
+  await clock.settle()
+  const uiAfterClear = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  expect(await uiAfterClear.find({ type: 'Text', text: /Late zombie card/ })).toBeUndefined()
+  await uiAfterClear.unmount()
+
+  // 2. Load a real card, Send a standalone note -> Undo restores exact note text -> clearing note sticks on stance
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+  resolveManualFork!({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({
+        cards: [
+          makeCardJson({
+            claim: 'Concise prose beats exhaustive documentation here.',
+            counterClaim: 'Exhaustive reference docs beat short summaries here.',
+            fingerprint: 'concise vs exhaustive prose',
+            ifOther: 'expand prose detail',
+          }),
+        ],
+      }),
+    },
+  })
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  const noteInput: any = await ui.find({ type: 'Input' })
+  await ui.input({ key: noteInput.key, text: 'Keep it tight and scannable' })
+  expect(await ui.find({ type: 'Text', text: /Answered "Note"/ })).toBeDefined()
+
+  // Undo restores the exact sent note back into the Input box
+  await ui.press({ key: 'undo-last' })
+  const restoredInput: any = await ui.find({ type: 'Input' })
+  expect(restoredInput.props?.value).toBe('Keep it tight and scannable')
+
+  // Explicitly clearing the restored note and pressing a stance sends an empty note (no ghost note!)
+  await ui.input({ key: restoredInput.key, text: '', kind: 'change' })
+  await clock.advance(400)
+  await ui.press({ key: 'pick-depends' })
+
+  // Subagent calling check_assumptions must NOT consume the main agent's pending whisper
+  const subPull = await $.tool.call({
+    tool: 'mcp__assumption-pulse__check_assumptions',
+    scope: 'notable',
+    agentId: 'sub-reader',
+  })
+  expect(subPull.result).toContain('Concise prose')
+  expect(subPull.result).not.toContain('Keep it tight and scannable')
+
+  // Hold a prompt open, switch sessions, then release old prompt -> new session's c-1 must NOT be consumed
+  holdPrompt = true
+  const oldPromptPromise = $.prompt.submit({ text: 'old session prompt' })
+  for (let i = 0; i < 10 && !resolvePendingPrompt; i += 1) await Promise.resolve()
+  expect(resolvePendingPrompt).not.toBeNull()
+
+  sessionIdRef.value = 'sess-reg-2'
+  await $.classic.SessionStart({ source: 'clear' })
+  await $.command.run({ command: 'assumptions', args: 'probe' })
+  await clock.settle()
+  resolveManualFork!({
+    value: {
+      isAnswered: true,
+      text: JSON.stringify({
+        cards: [
+          makeCardJson({
+            claim: 'New session card one stays unconsumed.',
+            counterClaim: 'New session card one is skipped.',
+            fingerprint: 'new session c1',
+            ifOther: 'change new session behavior',
+          }),
+        ],
+      }),
+    },
+  })
+  await clock.settle()
+  await ui.unmount()
+
+  const ui2 = await $.ui.mount({ ...PANE_BASE, surface: 'desktop' })
+  const noteInput2: any = await ui2.find({ type: 'Input' })
+  await clock.advance(400)
+  await ui2.input({ key: noteInput2.key, text: 'Important note for session two' })
+
+  // Release old session's held prompt NOW
+  resolvePendingPrompt!(null)
+  await oldPromptPromise
+
+  // New session's c-1 whisper MUST still be unconsumed!
+  const toolAfterOldPrompt = await $.tool.call({ tool: 'Read', file_path: 'src/new.ts' })
+  expect(Array.isArray(toolAfterOldPrompt.context)).toBe(true)
+  expect(toolAfterOldPrompt.context[0]).toContain('Important note for session two')
+
+  // Blank Log Edit save on a standalone Note card must be refused (editor stays open, note intact)
+  await ui2.press({ key: 'tab-log' })
+  const editBtn: any = await ui2.find({ type: 'Button', text: 'Edit' })
+  await ui2.press({ key: editBtn.key })
+  const editNoteInput: any = await ui2.find({ type: 'Input' })
+  await ui2.input({ key: editNoteInput.key, text: '   ' })
+  // Still open because blank save on standalone note was refused
+  expect(await ui2.find({ type: 'Button', text: 'Done' })).toBeDefined()
+  await ui2.unmount()
+
+  // Dropped prompt must not enter clean-room context
+  dropPrompt = true
+  const dropped = await $.prompt.submit({ text: 'SECRET DROPPED PROMPT DO NOT LEAK' })
+  expect(dropped.drop).toBe('rejected')
 })

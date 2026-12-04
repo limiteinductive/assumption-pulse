@@ -56,16 +56,17 @@ claude --plugin-dir ./assumption-pulse
 
 | Control | Key | Meaning | Tells Claude? |
 | --- | --- | --- | --- |
-| **Agree** / **Disagree** | `a` / `b` | Confirm or reject the claim (or pick pole A / B on decision cards) | Only if you disagree with what Claude assumed |
+| **Agree** / **Disagree** *(or **Option A** / **Option B**)* | `a` / `b` | Confirm or reject the premise, or pick between full wrapping `A.` / `B.` options on decision cards | If you diverge from Claude's bet, or on open-ended taste/direction cards |
 | **Mixed** / **Depends** | `d` | True in some situations, nuanced | Yes (once) |
 | **Don't know** | `k` | Undecided or unsure—don't silently assume | Yes (once) |
-| **Unclear** | — | Wording needs clarification | Yes (once) |
-| **Note** *(always open)* | — | Multi-line note box right on the card; anything typed or dictated here is sent automatically with whichever answer you click | Yes (once) |
-| **Dictate** *(macOS)* | — | Streams live on-device voice transcription (`SFSpeechRecognizer`) straight into the Note box; click again or press an answer to stop | Yes (via Note) |
-| **Skip** | — | Moves the card to **Log** (can be **Restore**d later) | No |
-| **Undo** | — | Reverts the last answer and puts the card back on screen | — |
+| **Don't care** / **You choose** | `y` | Silently delegate this call back to Claude (`Don't care` on belief cards, `You choose` on decision cards) | No |
+| **Unclear** | `q` | Wording needs clarification | Yes (once) |
+| **Skip** | `s` | Moves the card to **Log** (can be **Restore**d later) | No |
+| **👎** *(Downvote)* | `x` | Dislike the question itself—silently archives to **Log** (restorable), dampens that territory/angle, and steers future probes away from it | No |
+| **Note** *(always open)* | `Enter` / **Send** | Multi-line note box right on the card. Press `Enter` or click **Send** to submit the note as its own response—or type/dictate and click any stance to attach the note to it | Yes (once) |
+| **Dictate** *(macOS)* | — | Streams live on-device voice transcription (`SFSpeechRecognizer`) straight into the Note box; click again, press **Send**, or pick a stance to stop | Yes (via Note) |
+| **Undo** | — | Reverts the last answer (restoring any sent note) and puts the card back on screen | — |
 | **Log → Edit** | — | Change your stance or note on any answered card | Yes (re-arms whisper if changed) |
-| **You choose** *(decision cards)* | — | Delegate a branch choice back to Claude | No |
 
 *Note on macOS Dictation: The first click on **Dictate** compiles the bundled native Swift helper once (~2s) and requests macOS Microphone & Speech Recognition permission. Everything runs on-device with zero external installs or API keys.*
 
@@ -114,11 +115,11 @@ claude plugin configure assumption-pulse@assumption-pulse
 
 ## How It Works
 
-- **Prompt-cache-friendly excavation (`$.model.fork` + first-turn fallback):** Periodically forks the active session model (reusing the main prompt cache) every 2 tool starts, on a 4s heartbeat during active turns / long tool calls / subagents, and on answer refills—falling back to `$.model.complete` on turn 1 before a fork snapshot exists.
-- **Belief-first, one level deeper:** ~75–80% of cards are **Belief cards**—declarative, user-judgeable assumptions beneath surface code choices (runtime bets, user mental models, durability horizon)—with occasional **Decision cards** (`A` vs `B`) for irreducible branch points.
-- **8-dimension, 40-lens ontology + 3-altitude rotation:** Rotates across `mechanism`, `behavior`, and `frame` altitudes and 8 assumption dimensions with counterfactual (`ifOther`) deduplication so cards stay diverse and non-repetitive.
-- **Anti-agree-spamming (PRD polarity balancing):** Every belief card has both a positive `claim` and positive rival `counterClaim` (no clumsy `"NOT"` negations). Pseudo-random balancing ensures aligning with Claude alternates between **Agree** and **Disagree** (never 3× in a row), keeping `agent assumed` tucked in the **Log**.
-- **Passive affordance (`check_assumptions`):** Notable reactions emit a single consumed-once whisper at the next tool call or prompt, pointing Claude to the optional `check_assumptions` tool if it wants full details.
+- **Dual-channel excavation (Detached Clean-Room + Prompt-Cache Fork):** Pure taste, quality-bar, framing, human/time, and alternative-angle probes run through a detached clean-room `$.model.complete` channel fed only the user's high-level intent arc and live reaction signals (zero raw file diffs). Concrete real-world constraint checks (`reality-spec`) run as dedicated 1-slot `$.model.fork` probes on a strict cooldown so implementation trivia never takes over the stream.
+- **Orthogonal Spark Engine (6 territories × 12 operators):** Weighted, recency-guarded rotation across 6 domain-general territories (*Taste & Experience*, *Quality Bar*, *Framing & Scope*, *People & Time*, *Alternative Angle*, *Real-World Constraints*) and 12 cognitive operators (*Good vs. passable*, *Anti-goal*, *Subtraction*, *Inversion*, *Tone & density*, *Pre-mortem*, *Rival approach*, *Taste trade-off*, *Collaboration style*, *Core unit*, *Second-order effect*, *Constraint test*), plus periodic dialectic follow-ups on your recent divergences, `Mixed` stances, and notes.
+- **Closed-loop adaptation:** Downvoting (`👎` / `x`) silently dampens that territory and operator, puts the operator on cooldown, and passes the last 3 downvoted examples (with any optional note) so future probes avoid that angle. Skipping/delegating gently dampens a territory; divergences, `Mixed` answers, and notes boost it.
+- **Anti-agree-spamming (PRD polarity balancing):** Every belief card has both a positive `claim` and positive rival `counterClaim` (no clumsy `"NOT"` negations). Pseudo-random balancing ensures aligning with Claude alternates between **Agree** and **Disagree** (never 3× in a row), keeping the card UI quiet and tucking `agent assumed` into the **Log**.
+- **Passive affordance (`check_assumptions`):** Notable reactions (divergences, open-ended choices, `Mixed`, `Don't know`, `Unclear`, standalone notes, or edits) emit a single revision-bound consumed-once whisper at the next tool call or prompt, pointing Claude to the optional `check_assumptions` tool. Subagent pulls never consume the main agent's pending whispers.
 
 ---
 

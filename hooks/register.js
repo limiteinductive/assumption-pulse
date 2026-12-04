@@ -1,13 +1,20 @@
 import {
+  DOWNVOTE_OP_COOLDOWN,
   buildForkPrompt,
-  sampleCandidateLenses,
-  shouldAllowDecision,
+  commitSamplerResults,
+  mapLegacyTerritory,
+  sampleCardSlots,
+  sanitizeSamplerState,
+  updateOperatorWeight,
+  updateTerritoryWeight,
 } from './ontology.js'
 import {
   MAX_QUEUE_SIZE,
   buildWhisper,
   choiceLabel,
   enqueueCards,
+  extractDownvotedExamples,
+  extractFaultLines,
   formatLedgerForAgent,
   isBeliefCard,
   isDivergent,
@@ -28,20 +35,22 @@ const REFILL_COOLDOWN_MS = 1_500
 const HEARTBEAT_TARGET_PENDING = 4
 const MAX_CARDS_PER_FORK = 3
 const EMPTY_BACKOFF_MS = [8_000, 15_000, 25_000]
-const FORK_TIMEOUT_MS = 20_000
+const CLEAN_ROOM_TIMEOUT_MS = 12_000
+const FORK_WAIT_LIMIT_MS = 45_000
 const ANSWER_LOCK_MS = 300
 const LOG_PAGE_SIZE = 12
 const MAX_RECENT_EVENTS = 18
+const MAX_INTENT_ARC = 10
 const MAX_COVERED_HISTORY = 60
 const MAX_ANSWERED_HISTORY = 100
 const MAX_STORED_SESSIONS = 20
 const MAX_EVAL_BYTES = 1_500_000
 const LEDGER_INDEX_KEY = 'ledger:__index__'
 
-// Skipped / pushed-out cards are an archive: kept until restored or cleared.
+// Skipped / pushed-out / downvoted cards stay archived until restored or cleared.
 // Only regular answers fall off the history cap.
 function trimAnswered(list) {
-  const answers = list.filter((c) => c.answer !== 'skip')
+  const answers = list.filter((c) => c.answer !== 'skip' && c.answer !== 'downvote')
   const drop = Math.max(0, answers.length - MAX_ANSWERED_HISTORY)
   if (drop === 0) return list
   const dropIds = new Set(answers.slice(0, drop).map((c) => c.id))
@@ -55,6 +64,9 @@ let evalLogEnabled = false
 let registeredToolName = TOOL_NAME_FALLBACK
 let sessionId = null
 let sessionGeneration = 0
+let clearGeneration = 0
+let probeSeq = 0
+let whisperRevSeq = 0
 let storeWritable = false
 let storeDegraded = false
 
@@ -62,6 +74,7 @@ let pending = []
 let answered = []
 let covered = []
 let recentEvents = []
+let userIntentArc = []
 let currentUserPrompt = ''
 let turnIndex = 0
 let toolStepCount = 0
@@ -70,7 +83,8 @@ let turnActive = false
 let sessionBusy = false
 let activeSubagentTurns = 0
 let activeToolCalls = 0
-let useLowEffortFork = true
+let useForkEffort = true
+let attachedForksRun = 0
 let lastForkAt = -Infinity
 let lastForkStep = 0
 let forkInFlight = false
@@ -95,6 +109,8 @@ let dictateStarting = false
 let dictateError = null
 let activeDictateStream = null
 let dictateSessionSeq = 0
+let dictateBaseText = ''
+let lastDictatedValue = ''
 let editingLogId = null
 let editingLogNote = ''
 let lastAnswerAt = -Infinity
@@ -102,13 +118,7 @@ let lastReceipt = null // { label, cardId }
 let lastUndo = null
 let cardSeq = 0
 
-let samplerState = {
-  dimensionBag: [],
-  lastDimension: null,
-  altitudeBag: [],
-  lastAltitude: null,
-  lensCounts: {},
-}
+let samplerState = sanitizeSamplerState()
 
 let prdState = {
   lastAgentSlot: null,
@@ -162,6 +172,7 @@ function isAgentWorking() {
 
 function resetSessionState() {
   sessionGeneration += 1
+  clearGeneration += 1
   abortActiveAutoFork()
   stopDictation()
   activeForkController = null
@@ -170,6 +181,7 @@ function resetSessionState() {
   answered = []
   covered = []
   recentEvents = []
+  userIntentArc = []
   currentUserPrompt = ''
   turnIndex = 0
   toolStepCount = 0
@@ -178,7 +190,8 @@ function resetSessionState() {
   sessionBusy = false
   activeSubagentTurns = 0
   activeToolCalls = 0
-  useLowEffortFork = true
+  useForkEffort = true
+  attachedForksRun = 0
   lastForkAt = -Infinity
   lastForkStep = 0
   forkInFlight = false
@@ -190,19 +203,15 @@ function resetSessionState() {
   cursor = 0
   viewedId = null
   noteDrafts = {}
+  dictateBaseText = ''
+  lastDictatedValue = ''
   editingLogId = null
   editingLogNote = ''
   lastAnswerAt = -Infinity
   lastReceipt = null
   lastUndo = null
   cardSeq = 0
-  samplerState = {
-    dimensionBag: [],
-    lastDimension: null,
-    altitudeBag: [],
-    lastAltitude: null,
-    lensCounts: {},
-  }
+  samplerState = sanitizeSamplerState()
   prdState = {
     lastAgentSlot: null,
     sameSlotStreak: 0,
@@ -237,6 +246,27 @@ function recordEvent(summary) {
   recentEvents = [...recentEvents.slice(-(MAX_RECENT_EVENTS - 1)), summary]
   // New session evidence resets empty-batch backoff immediately
   consecutiveEmptyForks = 0
+}
+
+function recordIntent(entry) {
+  if (typeof entry !== 'string' || !entry.trim()) return
+  userIntentArc = [...userIntentArc.slice(-(MAX_INTENT_ARC - 1)), entry.trim()]
+}
+
+function sanitizeAssistantSummaryForIntent(text) {
+  if (typeof text !== 'string') return ''
+  // Strip fenced code blocks and inline backticked file/command paths before clean-room storage
+  const noBlocks = text.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]+`/g, ' ')
+  const cleanLines = noBlocks
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(
+      (l) =>
+        l &&
+        !/^(?:[+-]{3}|@@|\$\s|diff --git)/.test(l) &&
+        !/[a-z0-9_-]+\/[a-z0-9_.-]+\.(?:ts|tsx|js|jsx|py|go|rs|kt|java|swift|json|sql)\b/i.test(l),
+    )
+  return cleanLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 180)
 }
 
 async function resolveSessionId($) {
@@ -309,6 +339,7 @@ function persistLedger($) {
     pending,
     answered: trimAnswered(answered),
     covered: covered.slice(-MAX_COVERED_HISTORY),
+    userIntentArc: userIntentArc.slice(-MAX_INTENT_ARC),
     samplerState,
     prdState,
     stats,
@@ -355,7 +386,10 @@ async function loadLedger($) {
     pending = Array.isArray(saved.pending) ? saved.pending : []
     answered = Array.isArray(saved.answered) ? trimAnswered(saved.answered) : []
     covered = Array.isArray(saved.covered) ? saved.covered.slice(-MAX_COVERED_HISTORY) : []
-    if (saved.samplerState) samplerState = { ...samplerState, ...saved.samplerState }
+    userIntentArc = Array.isArray(saved.userIntentArc)
+      ? saved.userIntentArc.filter((s) => typeof s === 'string').slice(-MAX_INTENT_ARC)
+      : []
+    if (saved.samplerState) samplerState = sanitizeSamplerState(saved.samplerState)
     if (saved.prdState) prdState = { ...prdState, ...saved.prdState }
     if (saved.stats) stats = { ...stats, ...saved.stats }
     if (typeof saved.cardSeq === 'number') cardSeq = saved.cardSeq
@@ -406,12 +440,16 @@ function appendEvalLog($, entry) {
   return evalLogChain
 }
 
-async function markWhisperConsumed($, ids) {
+async function markWhisperConsumed($, ids, { expectedGen = sessionGeneration, expectedRevs = null } = {}) {
   if (!Array.isArray(ids) || ids.length === 0) return
+  if (expectedGen !== sessionGeneration) return
   const idSet = new Set(ids)
   let changed = false
   answered = answered.map((c) => {
     if (!idSet.has(c.id) || c.whisperConsumed) return c
+    if (expectedRevs && Object.prototype.hasOwnProperty.call(expectedRevs, c.id)) {
+      if ((c.whisperRev ?? 0) !== expectedRevs[c.id]) return c
+    }
     changed = true
     return { ...c, whisperConsumed: true }
   })
@@ -469,9 +507,12 @@ async function startDictation($, cardId) {
   const gen = sessionGeneration
   const mySeq = ++dictateSessionSeq
   const card = pending.find((c) => c.id === cardId)
-  const baseText = (
-    typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : (card?.pendingNote ?? '')
+  dictateBaseText = (
+    Object.prototype.hasOwnProperty.call(noteDrafts, cardId)
+      ? noteDrafts[cardId]
+      : (card?.pendingNote ?? '')
   ).trim()
+  lastDictatedValue = dictateBaseText
 
   dictatingCardId = cardId
   dictateStarting = true
@@ -545,8 +586,12 @@ async function startDictation($, cardId) {
                 if (typeof parsed?.text === 'string') {
                   dictateStarting = false
                   const spoken = parsed.text.trim()
-                  noteDrafts[cardId] =
-                    baseText && spoken ? `${baseText} ${spoken}` : spoken || baseText
+                  const nextVal =
+                    dictateBaseText && spoken
+                      ? `${dictateBaseText} ${spoken}`
+                      : spoken || dictateBaseText
+                  lastDictatedValue = nextVal
+                  noteDrafts[cardId] = nextVal
                   $.ui.invalidate('ui.render')
                 }
               } catch {
@@ -674,6 +719,8 @@ async function runFork($, reason, { force = false } = {}) {
     return
   }
   const gen = sessionGeneration
+  const myClearGen = clearGeneration
+  const myProbeId = ++probeSeq
 
   if (!force && (userDismissedPane || !isAgentWorking() || pending.length >= HEARTBEAT_TARGET_PENDING)) {
     return
@@ -682,8 +729,34 @@ async function runFork($, reason, { force = false } = {}) {
   forkInFlight = true
   activeForkWasAuto = !force
   let now = 0
-  let abortTimer = null
   let ac = null
+  const raceWithDeadline = (promise, ms) => {
+    let timer = null
+    const deadlinePromise = new Promise((resolve) => {
+      try {
+        timer = $.clock.after(ms, () => resolve({ __timedOut: true }))
+      } catch {
+        // Fallback when clock unavailable
+      }
+    })
+    return Promise.race([
+      Promise.resolve(promise).then((value) => ({ __timedOut: false, value })),
+      deadlinePromise,
+    ]).finally(() => {
+      if (timer) {
+        try {
+          timer.cancel()
+        } catch {
+          // Ignore cancel errors
+        }
+      }
+    })
+  }
+  const isProbeStillValid = () =>
+    gen === sessionGeneration &&
+    myClearGen === clearGeneration &&
+    (force || (!userDismissedPane && (!ac || !ac.signal.aborted)))
+
   try {
     try {
       now = await $.clock.now()
@@ -691,8 +764,7 @@ async function runFork($, reason, { force = false } = {}) {
       now = Date.now()
     }
 
-    if (gen !== sessionGeneration) return
-    if (!force && userDismissedPane) return
+    if (!isProbeStillValid()) return
 
     const minCooldown = effectiveCooldownMs(reason)
     if (!force && now - lastForkAt < minCooldown) {
@@ -710,125 +782,172 @@ async function runFork($, reason, { force = false } = {}) {
     $.ui.invalidate('ui.render')
 
     const highTension = (prdState.alignedStreak ?? 0) >= 2
-    const sampled = sampleCandidateLenses(samplerState, { count: 3, highTension })
-    const nextSamplerState = sampled.nextState
-    const allowDecision = shouldAllowDecision(prdState)
+    const faultLines = extractFaultLines(answered, { limit: 4 })
+    const downvotedExamples = extractDownvotedExamples(answered, { limit: 3 })
     const desiredCount = force
       ? MAX_CARDS_PER_FORK
       : Math.max(1, Math.min(MAX_CARDS_PER_FORK, HEARTBEAT_TARGET_PENDING - pending.length))
 
-    const prompt = buildForkPrompt({
-      recentEvents,
-      coveredItems: covered,
-      suggestedLenses: sampled.lenses,
-      altitude: sampled.altitude,
-      allowDecision,
+    const sampled = sampleCardSlots(samplerState, {
+      count: desiredCount,
       highTension,
-      pendingCount: pending.length,
-      desiredCount,
-      reason,
+      faultLines,
+      allowSpec: !force && pending.length > 0,
     })
+    const hasSpecSlot = sampled.slots.some((s) => s.territory.id === 'reality-spec')
 
     ac = new AbortController()
     activeForkController = ac
-    try {
-      abortTimer = $.clock.after(FORK_TIMEOUT_MS, () => {
-        try {
-          ac.abort()
-        } catch {
-          // Ignore abort errors
-        }
-      })
-    } catch {
-      abortTimer = null
-    }
 
-    const forkReq = useLowEffortFork ? { prompt, effort: 'low' } : { prompt }
-    let reply = await $.model.fork(forkReq, { signal: ac.signal })
+    let reply = null
+    let usedCleanRoom = false
     let usedFallbackComplete = false
+    let cleanRoomTimedOut = false
+    let forkTimedOut = false
 
-    // If low-effort caused a full-transcript cache rewrite on a model without per-message effort,
-    // drop effort for subsequent forks so prompt cache hits stay near 100%.
-    if (
-      useLowEffortFork &&
-      reply &&
-      reply.isAnswered &&
-      reply.usage &&
-      stats.forksRun > 0 &&
-      Number(reply.usage.cache_creation_input_tokens ?? 0) > 4_000 &&
-      Number(reply.usage.cache_creation_input_tokens ?? 0) >
-        Number(reply.usage.cache_read_input_tokens ?? 0) * 2
-    ) {
-      useLowEffortFork = false
-    }
-
-    // First-turn fallback: $.model.fork returns 'nothing-to-fork' before turn 1 completes.
-    // Fall back to $.model.complete on the session's own model so cards pop immediately on turn 1.
-    if (
-      reply &&
-      reply.reason === 'nothing-to-fork' &&
-      gen === sessionGeneration &&
-      !ac.signal.aborted &&
-      (currentUserPrompt || recentEvents.length > 0)
-    ) {
+    // Detached Clean-Room channel: for pure non-spec probes when we have the user's
+    // high-level intent arc, call $.model.complete WITHOUT the raw execution transcript.
+    if (!hasSpecSlot && (userIntentArc.length > 0 || currentUserPrompt)) {
       try {
         const model = await resolveSessionModel($)
-        const fallbackPrompt = buildForkPrompt({
-          recentEvents,
+        const cleanRoomPrompt = buildForkPrompt({
+          slots: sampled.slots,
+          userIntentArc,
           coveredItems: covered,
-          suggestedLenses: sampled.lenses,
-          altitude: sampled.altitude,
-          allowDecision,
+          faultLines,
+          downvotedExamples,
           highTension,
-          pendingCount: pending.length,
-          desiredCount,
           currentUserPrompt,
-          isStandaloneFallback: true,
+          isCleanRoom: true,
           reason,
         })
-        const completeReply = await $.model.complete(
-          { model, prompt: fallbackPrompt, maxTokens: 900 },
-          { signal: ac.signal },
+        const raced = await raceWithDeadline(
+          $.model.complete({
+            model,
+            prompt: cleanRoomPrompt,
+            effort: 'medium',
+            maxTokens: 900,
+            timeoutMs: CLEAN_ROOM_TIMEOUT_MS,
+          }),
+          CLEAN_ROOM_TIMEOUT_MS,
         )
-        if (completeReply) {
-          reply = completeReply
-          usedFallbackComplete = true
+        if (raced.__timedOut) {
+          cleanRoomTimedOut = true
+        } else {
+          const cleanReply = raced.value
+          if (cleanReply && cleanReply.isAnswered && typeof cleanReply.text === 'string' && cleanReply.text.trim()) {
+            reply = cleanReply
+            usedCleanRoom = true
+          }
         }
       } catch {
-        // If $.model.complete is unavailable/stubbed-off, keep original nothing-to-fork
+        // $.model.complete unavailable or not stubbed — fall through cleanly to $.model.fork
       }
     }
 
-    if (abortTimer) {
-      try {
-        abortTimer.cancel()
-      } catch {
-        // Ignore cancel errors
+    if (!usedCleanRoom && isProbeStillValid()) {
+      const prompt = buildForkPrompt({
+        slots: sampled.slots,
+        recentEvents,
+        userIntentArc,
+        coveredItems: covered,
+        faultLines,
+        downvotedExamples,
+        highTension,
+        currentUserPrompt,
+        reason,
+      })
+      const forkReq = useForkEffort ? { prompt, effort: 'medium' } : { prompt }
+      const racedFork = await raceWithDeadline($.model.fork(forkReq), FORK_WAIT_LIMIT_MS)
+      if (racedFork.__timedOut) {
+        forkTimedOut = true
+      } else {
+        reply = racedFork.value
       }
-      abortTimer = null
+
+      if (!forkTimedOut && reply && reply.isAnswered) {
+        attachedForksRun += 1
+        // If medium effort caused a full-transcript cache rewrite on a model without per-message effort,
+        // drop effort for subsequent attached forks so prompt cache hits stay near 100%.
+        // Skip attachedForksRun === 1 since the very first attached fork can naturally see a cold write.
+        if (
+          useForkEffort &&
+          reply.usage &&
+          attachedForksRun > 1 &&
+          Number(reply.usage.cache_creation_input_tokens ?? 0) > 4_000 &&
+          Number(reply.usage.cache_creation_input_tokens ?? 0) >
+            Number(reply.usage.cache_read_input_tokens ?? 0) * 2
+        ) {
+          useForkEffort = false
+        }
+      }
+
+      // First-turn fallback: $.model.fork returns 'nothing-to-fork' before turn 1 completes.
+      if (
+        !forkTimedOut &&
+        reply &&
+        reply.reason === 'nothing-to-fork' &&
+        isProbeStillValid() &&
+        (currentUserPrompt || recentEvents.length > 0)
+      ) {
+        try {
+          const model = await resolveSessionModel($)
+          const fallbackPrompt = buildForkPrompt({
+            slots: sampled.slots,
+            recentEvents,
+            userIntentArc,
+            coveredItems: covered,
+            faultLines,
+            downvotedExamples,
+            highTension,
+            currentUserPrompt,
+            isStandaloneFallback: true,
+            reason,
+          })
+          const racedFallback = await raceWithDeadline(
+            $.model.complete({
+              model,
+              prompt: fallbackPrompt,
+              effort: 'medium',
+              maxTokens: 900,
+              timeoutMs: CLEAN_ROOM_TIMEOUT_MS,
+            }),
+            CLEAN_ROOM_TIMEOUT_MS,
+          )
+          if (!racedFallback.__timedOut && racedFallback.value) {
+            reply = racedFallback.value
+            usedFallbackComplete = true
+          }
+        } catch {
+          // If $.model.complete is unavailable/stubbed-off, keep original nothing-to-fork
+        }
+      }
     }
 
-    // Discard late results if session switched, user dismissed pane, or auto probe was superseded by idle
-    if (gen !== sessionGeneration) return
-    if (!force && (userDismissedPane || ac.signal.aborted)) return
+    // Discard late results if session switched, /assumptions clear ran, pane dismissed, or wait timed out
+    if (forkTimedOut) {
+      if (!force) consecutiveEmptyForks += 1
+      return
+    }
+    if (!isProbeStillValid()) return
 
     if (reply && reply.reason === 'nothing-to-fork') {
+      if (cleanRoomTimedOut && !force) consecutiveEmptyForks += 1
       return
     }
 
-    samplerState = nextSamplerState
     stats.forksRun += 1
 
-    if (reply && reply.usage) {
+    // Only attribute prompt-cache stats from attached forks (not clean-room completions)
+    if (!usedCleanRoom && !usedFallbackComplete && reply && reply.usage) {
       stats.cacheReadTokens += Number(reply.usage.cache_read_input_tokens ?? 0)
       stats.cacheCreateTokens += Number(reply.usage.cache_creation_input_tokens ?? 0)
     }
 
     const rawText = reply && reply.isAnswered ? reply.text : ''
     const parsed = parseForkResponse(rawText, {
-      fallbackLens: sampled.lenses[0],
-      fallbackAltitude: sampled.altitude,
-      allowDecision,
+      assignedSlots: sampled.slots,
+      allowDecision: true,
       maxCards: desiredCount,
     })
 
@@ -843,8 +962,7 @@ async function runFork($, reason, { force = false } = {}) {
       stampedAt = Date.now()
     }
 
-    if (gen !== sessionGeneration) return
-    if (!force && userDismissedPane) return
+    if (!isProbeStillValid()) return
 
     // On automatic fills, only commit into available queue slots so we NEVER evict the card
     // the user is currently reading or annotating.
@@ -854,7 +972,13 @@ async function runFork($, reason, { force = false } = {}) {
 
     for (const cand of parsed) {
       if (fresh.length >= availableSlots) break
-      if (isDuplicateCard(cand, [...existingForDedupe, ...fresh])) continue
+      if (
+        isDuplicateCard(cand, [...existingForDedupe, ...fresh], {
+          chronologicalHistory: [...covered, ...fresh],
+        })
+      ) {
+        continue
+      }
       const placed = placeCardSlots(cand, nextPrd)
       nextPrd = placed.nextPrdState
       cardSeq += 1
@@ -868,6 +992,8 @@ async function runFork($, reason, { force = false } = {}) {
     }
 
     prdState = nextPrd
+    // Advance sampler state ONLY for accepted cards (and retire stubborn follow-ups after 2 misses)
+    samplerState = commitSamplerResults(samplerState, sampled, fresh)
 
     if (fresh.length === 0) {
       stats.forksEmpty += 1
@@ -887,6 +1013,7 @@ async function runFork($, reason, { force = false } = {}) {
           title: c.title,
           claim: c.claim ?? null,
           counterClaim: c.counterClaim ?? null,
+          territory: c.territory ?? null,
         })),
       ].slice(-MAX_COVERED_HISTORY)
 
@@ -898,11 +1025,15 @@ async function runFork($, reason, { force = false } = {}) {
     await persistLedger($)
     await appendEvalLog($, {
       kind: 'fork',
+      probeId: myProbeId,
       at: stampedAt,
       reason,
+      channel: usedCleanRoom ? 'clean-room' : usedFallbackComplete ? 'fallback-complete' : 'fork',
+      usedCleanRoom,
       usedFallbackComplete,
+      cleanRoomTimedOut,
       highTension,
-      lenses: sampled.lenses.map((l) => l.id),
+      slots: sampled.slots.map((s) => `${s.territory.id}/${s.operator.id}`),
       isAnswered: Boolean(reply?.isAnswered),
       failReason: reply?.reason ?? null,
       parsedCount: parsed.length,
@@ -912,23 +1043,15 @@ async function runFork($, reason, { force = false } = {}) {
       cards: fresh.map((c) => ({
         id: c.id,
         kind: c.kind ?? 'decision',
-        altitude: c.altitude ?? null,
+        territory: c.territory ?? null,
+        operator: c.operator ?? null,
         title: c.title,
-        lens: c.lens,
-        dimension: c.dimension,
         agentLeaning: c.agentLeaning,
       })),
     })
   } catch {
     // Never break the main session on fork errors
   } finally {
-    if (abortTimer) {
-      try {
-        abortTimer.cancel()
-      } catch {
-        // Ignore cancel errors
-      }
-    }
     if (activeForkController === ac) {
       activeForkController = null
       activeForkWasAuto = false
@@ -983,12 +1106,13 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   pending = [...pending.slice(0, idx), ...pending.slice(idx + 1)]
 
   const answerMs = Math.max(0, now - (card.createdAt ?? now))
-  // Carry forward any in-progress note draft or saved pendingNote for this card
-  const draftForCard = typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : ''
+  // Distinguish an intentionally cleared draft ('') from an untouched pendingNote
+  const hasExplicitDraft = Object.prototype.hasOwnProperty.call(noteDrafts, cardId)
+  const draftForCard = hasExplicitDraft ? String(noteDrafts[cardId] ?? '') : null
   const cleanNote = (
     typeof noteText === 'string' && noteText.trim()
       ? noteText
-      : draftForCard.trim()
+      : draftForCard !== null
         ? draftForCard
         : typeof card.pendingNote === 'string'
           ? card.pendingNote
@@ -996,22 +1120,53 @@ async function recordAnswer($, cardId, choice, noteText = '') {
   ).trim()
 
   const { pendingNote: _discardPendingNote, ...baseCard } = card
+  const whisperRev = ++whisperRevSeq
   const answeredCard = {
     ...baseCard,
     answer: choice,
     answeredAt: now,
     answerMs,
     note: cleanNote,
-    whisperConsumed: false,
+    whisperRev,
+    whisperConsumed: choice === 'downvote' || choice === 'skip',
   }
 
   const prevAlignedStreak = prdState.alignedStreak ?? 0
+  const prevSamplerSnapshot = {
+    territoryWeights: { ...(samplerState.territoryWeights ?? {}) },
+    operatorWeights: { ...(samplerState.operatorWeights ?? {}) },
+    operatorCooldowns: { ...(samplerState.operatorCooldowns ?? {}) },
+  }
   answered = trimAnswered([...answered, answeredCard])
 
   const diverged = isDivergent(answeredCard)
   stats.cardsAnswered += 1
   stats.totalAnswerMs += answerMs
   if (diverged) stats.cardsDiverged += 1
+
+  const cardTerritory = card.territory ?? mapLegacyTerritory(card.dimension, card.altitude)
+  const cardOperator = card.operator ?? null
+  if (choice === 'downvote') {
+    const nextOpCooldowns = { ...(samplerState.operatorCooldowns ?? {}) }
+    if (cardOperator) nextOpCooldowns[cardOperator] = DOWNVOTE_OP_COOLDOWN
+    samplerState = {
+      ...samplerState,
+      territoryWeights: updateTerritoryWeight(samplerState.territoryWeights, cardTerritory, 'downvote'),
+      operatorWeights: updateOperatorWeight(samplerState.operatorWeights, cardOperator, 'downvote'),
+      operatorCooldowns: nextOpCooldowns,
+    }
+  } else if (choice === 'skip' || choice === 'delegate') {
+    samplerState = {
+      ...samplerState,
+      territoryWeights: updateTerritoryWeight(samplerState.territoryWeights, cardTerritory, 'dampen'),
+    }
+  } else if (diverged || choice === 'depends' || choice === 'note' || cleanNote.length > 0) {
+    samplerState = {
+      ...samplerState,
+      territoryWeights: updateTerritoryWeight(samplerState.territoryWeights, cardTerritory, 'boost'),
+      operatorWeights: updateOperatorWeight(samplerState.operatorWeights, cardOperator, 'boost'),
+    }
+  }
 
   if (
     (choice === 'A' || choice === 'B') &&
@@ -1020,7 +1175,7 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     !cleanNote
   ) {
     prdState = { ...prdState, alignedStreak: prevAlignedStreak + 1 }
-  } else if (choice === 'delegate' || choice === 'skip') {
+  } else if (choice === 'delegate' || choice === 'skip' || choice === 'downvote') {
     // Neutral: leave streak unchanged
   } else {
     prdState = { ...prdState, alignedStreak: 0 }
@@ -1028,7 +1183,9 @@ async function recordAnswer($, cardId, choice, noteText = '') {
 
   lastUndo = {
     card,
+    sentNote: cleanNote,
     prevAlignedStreak,
+    prevSamplerSnapshot,
     answerMs,
     diverged,
   }
@@ -1051,8 +1208,8 @@ async function recordAnswer($, cardId, choice, noteText = '') {
     kind: 'reaction',
     at: now,
     cardId: card.id,
-    lens: card.lens,
-    dimension: card.dimension,
+    territory: card.territory ?? null,
+    operator: card.operator ?? null,
     choice,
     agentLeaning: card.agentLeaning,
     diverged,
@@ -1082,8 +1239,22 @@ async function handleUndo($) {
   }
 
   prdState = { ...prdState, alignedStreak: snapshot.prevAlignedStreak ?? 0 }
+  if (snapshot.prevSamplerSnapshot) {
+    samplerState = {
+      ...samplerState,
+      territoryWeights: { ...snapshot.prevSamplerSnapshot.territoryWeights },
+      operatorWeights: { ...snapshot.prevSamplerSnapshot.operatorWeights },
+      operatorCooldowns: { ...snapshot.prevSamplerSnapshot.operatorCooldowns },
+    }
+  }
 
-  putBackInQueue(snapshot.card, snapshot.card.createdAt ?? 0)
+  const cardToRestore = snapshot.sentNote
+    ? { ...snapshot.card, note: snapshot.sentNote }
+    : snapshot.card
+  putBackInQueue(cardToRestore, snapshot.card.createdAt ?? 0)
+  if (snapshot.sentNote) {
+    noteDrafts[snapshot.card.id] = snapshot.sentNote
+  }
 
   lastReceipt = null
   $.ui.invalidate('ui.render')
@@ -1102,13 +1273,14 @@ function archiveCards(cards, at) {
       answeredAt: at,
       answerMs: 0,
       note: c.pendingNote ?? '',
+      whisperRev: ++whisperRevSeq,
       whisperConsumed: true,
     })),
   ]
 }
 
 function putBackInQueue(card, at) {
-  const { answer, answeredAt, answerMs, note, whisperConsumed, autoArchived, ...clean } = card
+  const { answer, answeredAt, answerMs, note, whisperConsumed, whisperRev, autoArchived, ...clean } = card
   const restored = note ? { ...clean, pendingNote: note } : clean
   const combined = [restored, ...pending.filter((c) => c.id !== restored.id)]
   pending = combined.slice(0, MAX_QUEUE_SIZE)
@@ -1118,7 +1290,9 @@ function putBackInQueue(card, at) {
 }
 
 async function handleRestore($, cardId) {
-  const idx = answered.findIndex((c) => c.id === cardId && c.answer === 'skip')
+  const idx = answered.findIndex(
+    (c) => c.id === cardId && (c.answer === 'skip' || c.answer === 'downvote'),
+  )
   if (idx === -1) return false
   const card = answered[idx]
   answered = [...answered.slice(0, idx), ...answered.slice(idx + 1)]
@@ -1143,8 +1317,9 @@ async function handleRestore($, cardId) {
 }
 
 /**
- * Pressing Enter in the always-open Note box persists the draft onto the card
- * so it carries through whichever stance (Agree / Disagree / Mixed / Don't know) the user picks.
+ * Pressing Enter or clicking Send on the Queue Note box sends the note directly as
+ * a standalone response (`answer: 'note'`) when non-empty.
+ * Typing/dictating without pressing Enter still carries the draft along when clicking any stance.
  */
 async function handleNoteSubmit($, targetId, value) {
   const clean = typeof value === 'string' ? value.trim() : ''
@@ -1153,24 +1328,25 @@ async function handleNoteSubmit($, targetId, value) {
     return
   }
 
-  noteDrafts[targetId] = clean
-
-  // 1. Pending card: save note onto the card and keep it visible for stance selection
+  // 1. Pending card: submit non-empty note directly as a standalone free-text response
   const pIdx = pending.findIndex((c) => c.id === targetId)
   if (pIdx !== -1) {
-    pending = pending.map((c) => (c.id === targetId ? { ...c, pendingNote: clean } : c))
-    $.ui.invalidate('ui.render')
-    await persistLedger($)
+    if (!clean) {
+      $.ui.invalidate('ui.render')
+      return
+    }
+    await recordAnswer($, targetId, 'note', clean)
     return
   }
 
-  // 2. Answered card (if card moved to answered before note saved)
+  // 2. Answered card (ignore archived skip/downvote cards so a late Enter never mutates them)
   if (clean) {
     let updated = false
     answered = answered.map((c) => {
       if (c.id !== targetId) return c
+      if (c.answer === 'skip' || c.answer === 'downvote' || c.autoArchived) return c
       updated = true
-      return { ...c, note: clean, whisperConsumed: false }
+      return { ...c, note: clean, whisperRev: ++whisperRevSeq, whisperConsumed: false }
     })
     if (updated) {
       delete noteDrafts[targetId]
@@ -1185,7 +1361,9 @@ async function handleNoteSubmit($, targetId, value) {
 
 async function handleEditAnswer($, cardId, newChoice, newNote) {
   const gen = sessionGeneration
-  const idxPre = answered.findIndex((c) => c.id === cardId && c.answer !== 'skip')
+  const idxPre = answered.findIndex(
+    (c) => c.id === cardId && c.answer !== 'skip' && c.answer !== 'downvote',
+  )
   if (idxPre === -1) return false
 
   let now = 0
@@ -1196,12 +1374,18 @@ async function handleEditAnswer($, cardId, newChoice, newNote) {
   }
 
   if (gen !== sessionGeneration) return false
-  const idx = answered.findIndex((c) => c.id === cardId && c.answer !== 'skip')
+  const idx = answered.findIndex(
+    (c) => c.id === cardId && c.answer !== 'skip' && c.answer !== 'downvote',
+  )
   if (idx === -1) return false
 
   const prev = answered[idx]
   const nextChoice = typeof newChoice === 'string' && newChoice ? newChoice : prev.answer
   const nextNote = typeof newNote === 'string' ? newNote.trim() : (prev.note ?? '')
+  // Refuse blank saves on standalone Note cards so we never create a contentless whisper
+  if (nextChoice === 'note' && !nextNote) {
+    return false
+  }
   const changed = nextChoice !== prev.answer || nextNote !== (prev.note ?? '')
 
   const updatedCard = {
@@ -1209,6 +1393,7 @@ async function handleEditAnswer($, cardId, newChoice, newNote) {
     answer: nextChoice,
     note: nextNote,
     editedAt: now,
+    whisperRev: changed ? ++whisperRevSeq : (prev.whisperRev ?? 0),
     whisperConsumed: changed ? false : prev.whisperConsumed,
   }
 
@@ -1347,12 +1532,17 @@ export function register(on, options = {}) {
 
   on('tool.call', async ($, e, next) => {
     if (e.tool === registeredToolName || e.tool === TOOL_NAME_FALLBACK) {
+      const pullGen = sessionGeneration
       const formatted = formatLedgerForAgent(answered, {
         scope: e.scope ?? 'notable',
         limit: e.limit ?? 10,
       })
-      if (formatted.returnedIds.length > 0) {
-        await markWhisperConsumed($, formatted.returnedIds)
+      // Subagent pulls are read-only so they never consume the main agent's pending whispers
+      if (e.agentId === undefined && formatted.returnedIds.length > 0) {
+        await markWhisperConsumed($, formatted.returnedIds, {
+          expectedGen: pullGen,
+          expectedRevs: formatted.returnedRevisions,
+        })
       }
       return { result: formatted.text }
     }
@@ -1394,9 +1584,13 @@ export function register(on, options = {}) {
 
     // Option D: Deliver consumed-once divergence whisper at next main-agent tool boundary
     if (result && !result.deny) {
+      const deliverGen = sessionGeneration
       const whisper = buildWhisper(answered)
       if (whisper) {
-        await markWhisperConsumed($, whisper.ids)
+        await markWhisperConsumed($, whisper.ids, {
+          expectedGen: deliverGen,
+          expectedRevs: whisper.revisions,
+        })
         return {
           ...result,
           context: [...(result.context ?? []), whisper.text],
@@ -1414,7 +1608,10 @@ export function register(on, options = {}) {
     }
     turnActive = false
     if (!e.isAborted && typeof e.answer === 'string' && e.answer.trim()) {
-      recordEvent('Assistant: ' + e.answer.replace(/\s+/g, ' ').slice(0, 72))
+      const compactAnswer = e.answer.replace(/\s+/g, ' ').trim()
+      recordEvent('Assistant: ' + compactAnswer.slice(0, 72))
+      const cleanIntent = sanitizeAssistantSummaryForIntent(e.answer)
+      if (cleanIntent) recordIntent('Assistant direction: ' + cleanIntent)
     }
     // Idle means stop: cancel pending automatic refills once all work finishes
     if (!isAgentWorking()) {
@@ -1430,24 +1627,34 @@ export function register(on, options = {}) {
       return next(e)
     }
 
-    if (typeof e.text === 'string' && e.text.trim()) {
-      currentUserPrompt = e.text.trim()
-      recordEvent('User: ' + e.text.replace(/\s+/g, ' ').slice(0, 96))
-      consecutiveEmptyForks = 0
-      if (isAgentWorking() && !userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
-        requestAutoFill($, 'prompt-submit')
-      }
-    }
-
+    const submitGen = sessionGeneration
     const whisper = buildWhisper(answered)
-    if (!whisper) return next(e)
+    const nextEvent = whisper
+      ? {
+          ...e,
+          context: [...(e.context ?? []), whisper.text],
+        }
+      : e
 
-    const res = await next({
-      ...e,
-      context: [...(e.context ?? []), whisper.text],
-    })
-    if (!res?.drop) {
-      await markWhisperConsumed($, whisper.ids)
+    const res = await next(nextEvent)
+    // Only commit whisper consumption and clean-room intent AFTER downstream hooks accept the prompt
+    if (!res?.drop && submitGen === sessionGeneration) {
+      if (whisper) {
+        await markWhisperConsumed($, whisper.ids, {
+          expectedGen: submitGen,
+          expectedRevs: whisper.revisions,
+        })
+      }
+      if (typeof e.text === 'string' && e.text.trim()) {
+        currentUserPrompt = e.text.trim()
+        const compactPrompt = e.text.replace(/\s+/g, ' ').trim()
+        recordEvent('User: ' + compactPrompt.slice(0, 96))
+        recordIntent('User: ' + compactPrompt.slice(0, 260))
+        consecutiveEmptyForks = 0
+        if (isAgentWorking() && !userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
+          requestAutoFill($, 'prompt-submit')
+        }
+      }
     }
     return res
   })
@@ -1458,6 +1665,8 @@ export function register(on, options = {}) {
       return { text: formatStatsSummary(), isTextDisplayOnly: true }
     }
     if (arg === 'clear') {
+      clearGeneration += 1
+      abortActiveAutoFork()
       stopDictation()
       stats.cardsExpired += pending.length
       pending = []
@@ -1648,49 +1857,49 @@ export function register(on, options = {}) {
             .filter(Boolean)
             .join(' · ')
 
+          const isArchivedRow = c.answer === 'skip' || c.answer === 'downvote'
           const isEditing = editingLogId === c.id
-          const titleRow =
-            c.answer === 'skip'
-              ? Box({
-                  flexDirection: 'row',
-                  justifyContent: 'space-between',
-                  columnGap: 'sm',
-                  children: [
-                    Text({ size: 'body', dimColor: true, children: [c.title] }),
-                    Button({
-                      key: `restore-${c.id}`,
-                      label: 'Restore',
-                      plain: true,
-                      onPress: async () => {
-                        await handleRestore($, c.id)
-                      },
-                    }),
-                  ],
-                })
-              : Box({
-                  flexDirection: 'row',
-                  justifyContent: 'space-between',
-                  columnGap: 'sm',
-                  children: [
-                    Text({ size: 'body', weight: 'semibold', children: [c.title] }),
-                    Button({
-                      key: `edit-${c.id}`,
-                      label: isEditing ? 'Close' : 'Edit',
-                      plain: true,
-                      dimColor: !isEditing,
-                      onPress: () => {
-                        if (isEditing) {
-                          editingLogId = null
-                          editingLogNote = ''
-                        } else {
-                          editingLogId = c.id
-                          editingLogNote = c.note ?? ''
-                        }
-                        redraw()
-                      },
-                    }),
-                  ],
-                })
+          const titleRow = isArchivedRow
+            ? Box({
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                columnGap: 'sm',
+                children: [
+                  Text({ size: 'body', dimColor: true, children: [c.title] }),
+                  Button({
+                    key: `restore-${c.id}`,
+                    label: 'Restore',
+                    plain: true,
+                    onPress: async () => {
+                      await handleRestore($, c.id)
+                    },
+                  }),
+                ],
+              })
+            : Box({
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                columnGap: 'sm',
+                children: [
+                  Text({ size: 'body', weight: 'semibold', children: [c.title] }),
+                  Button({
+                    key: `edit-${c.id}`,
+                    label: isEditing ? 'Close' : 'Edit',
+                    plain: true,
+                    dimColor: !isEditing,
+                    onPress: () => {
+                      if (isEditing) {
+                        editingLogId = null
+                        editingLogNote = ''
+                      } else {
+                        editingLogId = c.id
+                        editingLogNote = c.note ?? ''
+                      }
+                      redraw()
+                    },
+                  }),
+                ],
+              })
 
           const logChildren = [
             titleRow,
@@ -1700,14 +1909,16 @@ export function register(on, options = {}) {
             logChildren.push(Text({ size: 'footnote', children: [`Note: ${c.note}`] }))
           }
 
-          if (isEditing && c.answer !== 'skip') {
+          if (isEditing && !isArchivedRow) {
             const pickEditedStance = (choice) => async () => {
-              await handleEditAnswer($, c.id, choice, editingLogNote)
+              const saved = await handleEditAnswer($, c.id, choice, editingLogNote)
+              if (!saved) return
               editingLogId = null
               editingLogNote = ''
               redraw()
             }
             const stanceLabel = (choice, text) => (c.answer === choice ? `✓ ${text}` : text)
+            const delegateText = belief ? "Don't care" : 'You choose'
             const editStanceControls = belief
               ? Box({
                   flexDirection: 'row',
@@ -1737,7 +1948,7 @@ export function register(on, options = {}) {
                     }),
                     Button({
                       key: `edit-delegate-${c.id}`,
-                      label: stanceLabel('delegate', 'You choose'),
+                      label: stanceLabel('delegate', delegateText),
                       plain: true,
                       dimColor: c.answer !== 'delegate',
                       onPress: pickEditedStance('delegate'),
@@ -1755,33 +1966,24 @@ export function register(on, options = {}) {
                   flexDirection: 'column',
                   rowGap: 'sm',
                   children: [
-                    Box({
-                      flexDirection: 'column',
-                      width: '100%',
-                      children: [
-                        Button({
-                          key: `edit-a-${c.id}`,
-                          children: [stanceLabel('A', c.poleA)],
-                          onPress: pickEditedStance('A'),
-                        }),
-                      ],
-                    }),
-                    Box({
-                      flexDirection: 'column',
-                      width: '100%',
-                      children: [
-                        Button({
-                          key: `edit-b-${c.id}`,
-                          children: [stanceLabel('B', c.poleB)],
-                          onPress: pickEditedStance('B'),
-                        }),
-                      ],
-                    }),
+                    Text({ size: 'footnote', children: [`A. ${c.poleA}`] }),
+                    Text({ size: 'footnote', children: [`B. ${c.poleB}`] }),
                     Box({
                       flexDirection: 'row',
                       flexWrap: 'wrap',
                       columnGap: 'sm',
+                      rowGap: 'sm',
                       children: [
+                        Button({
+                          key: `edit-a-${c.id}`,
+                          label: stanceLabel('A', 'Option A'),
+                          onPress: pickEditedStance('A'),
+                        }),
+                        Button({
+                          key: `edit-b-${c.id}`,
+                          label: stanceLabel('B', 'Option B'),
+                          onPress: pickEditedStance('B'),
+                        }),
                         Button({
                           key: `edit-depends-${c.id}`,
                           label: stanceLabel('depends', 'Depends'),
@@ -1794,7 +1996,7 @@ export function register(on, options = {}) {
                         }),
                         Button({
                           key: `edit-delegate-${c.id}`,
-                          label: stanceLabel('delegate', 'You choose'),
+                          label: stanceLabel('delegate', delegateText),
                           plain: true,
                           dimColor: c.answer !== 'delegate',
                           onPress: pickEditedStance('delegate'),
@@ -1838,7 +2040,8 @@ export function register(on, options = {}) {
                           editingLogNote = value
                         },
                         onSubmit: async (value) => {
-                          await handleEditAnswer($, c.id, c.answer, value)
+                          const saved = await handleEditAnswer($, c.id, c.answer, value)
+                          if (!saved) return
                           editingLogId = null
                           editingLogNote = ''
                           redraw()
@@ -1926,106 +2129,58 @@ export function register(on, options = {}) {
       const cardId = card.id
       const belief = isBeliefCard(card)
 
-      const poleButton = (key, hotkey, choice, text) =>
-        Box({
-          key: `${key}-row`,
-          flexDirection: 'column',
-          width: '100%',
-          children: [
-            Button({
-              key,
-              hotkey,
-              children: [text],
-              onPress: async () => {
-                await recordAnswer($, cardId, choice)
-              },
-            }),
-          ],
-        })
-
-      // 4 equal-weight stance buttons for belief cards (only these carry quick a/b/d/k hotkeys)
-      const answerControls = belief
-        ? Box({
-            flexDirection: 'column',
-            rowGap: 'sm',
+      // Symmetrical 2x2 primary stance grid for BOTH belief and decision cards
+      // (Decision poles render as full wrapping Text above so buttons never ellipsize)
+      const answerControls = Box({
+        flexDirection: 'column',
+        rowGap: 'sm',
+        children: [
+          Box({
+            flexDirection: 'row',
+            columnGap: 'sm',
             children: [
-              Box({
-                flexDirection: 'row',
-                columnGap: 'sm',
-                children: [
-                  Button({
-                    key: 'pick-a',
-                    label: 'Agree',
-                    hotkey: 'a',
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'A')
-                    },
-                  }),
-                  Button({
-                    key: 'pick-b',
-                    label: 'Disagree',
-                    hotkey: 'b',
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'B')
-                    },
-                  }),
-                ],
+              Button({
+                key: 'pick-a',
+                label: belief ? 'Agree' : 'Option A',
+                hotkey: 'a',
+                onPress: async () => {
+                  await recordAnswer($, cardId, 'A')
+                },
               }),
-              Box({
-                flexDirection: 'row',
-                columnGap: 'sm',
-                children: [
-                  Button({
-                    key: 'pick-depends',
-                    label: 'Mixed',
-                    hotkey: 'd',
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'depends')
-                    },
-                  }),
-                  Button({
-                    key: 'pick-idk',
-                    label: "Don't know",
-                    hotkey: 'k',
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'idk')
-                    },
-                  }),
-                ],
+              Button({
+                key: 'pick-b',
+                label: belief ? 'Disagree' : 'Option B',
+                hotkey: 'b',
+                onPress: async () => {
+                  await recordAnswer($, cardId, 'B')
+                },
               }),
             ],
-          })
-        : Box({
-            flexDirection: 'column',
-            rowGap: 'sm',
+          }),
+          Box({
+            flexDirection: 'row',
+            columnGap: 'sm',
             children: [
-              poleButton('pick-a', 'a', 'A', card.poleA),
-              poleButton('pick-b', 'b', 'B', card.poleB),
-              Box({
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                columnGap: 'sm',
-                children: [
-                  Button({
-                    key: 'pick-depends',
-                    label: 'Depends',
-                    hotkey: 'd',
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'depends')
-                    },
-                  }),
-                  Button({
-                    key: 'pick-idk',
-                    label: "Don't know",
-                    hotkey: 'k',
-                    onPress: async () => {
-                      await recordAnswer($, cardId, 'idk')
-                    },
-                  }),
-                ],
+              Button({
+                key: 'pick-depends',
+                label: belief ? 'Mixed' : 'Depends',
+                hotkey: 'd',
+                onPress: async () => {
+                  await recordAnswer($, cardId, 'depends')
+                },
+              }),
+              Button({
+                key: 'pick-idk',
+                label: "Don't know",
+                hotkey: 'k',
+                onPress: async () => {
+                  await recordAnswer($, cardId, 'idk')
+                },
               }),
             ],
-          })
+          }),
+        ],
+      })
 
       const isDictatingHere = dictatingCardId === cardId
 
@@ -2033,8 +2188,21 @@ export function register(on, options = {}) {
       if (card.grounding) {
         claimChildren.push(Text({ size: 'footnote', dimColor: true, children: [card.grounding] }))
       }
+      if (!belief) {
+        claimChildren.push(
+          Box({
+            flexDirection: 'column',
+            rowGap: 'xs',
+            paddingTop: 'xs',
+            children: [
+              Text({ size: 'body', children: [`A. ${card.poleA}`] }),
+              Text({ size: 'body', children: [`B. ${card.poleB}`] }),
+            ],
+          }),
+        )
+      }
 
-      // Focal card framing claim + grounding + primary stance controls
+      // Focal card framing claim/poles + grounding + symmetrical 2x2 stance controls (quiet UI)
       const cardContainer = Box({
         flexDirection: 'column',
         rowGap: 'md',
@@ -2079,8 +2247,9 @@ export function register(on, options = {}) {
         )
       }
 
-      const currentNoteValue =
-        typeof noteDrafts[cardId] === 'string' ? noteDrafts[cardId] : (card.pendingNote ?? '')
+      const currentNoteValue = Object.prototype.hasOwnProperty.call(noteDrafts, cardId)
+        ? noteDrafts[cardId]
+        : (card.pendingNote ?? '')
 
       const noteBoxChildren = [
         Box({
@@ -2092,12 +2261,15 @@ export function register(on, options = {}) {
         }),
         Input({
           key: `note-input-${cardId}`,
-          placeholder: 'Optional note — sent with your answer',
+          placeholder: 'Optional note — Enter to send, or pick a stance',
           value: currentNoteValue,
           rows: 2,
-          submitLabel: 'Save',
+          submitLabel: 'Send',
           onInput: (value) => {
             noteDrafts[cardId] = value
+            if (isDictatingHere && value !== lastDictatedValue) {
+              dictateBaseText = value.trim()
+            }
           },
           onSubmit: async (value) => {
             await handleNoteSubmit($, cardId, value)
@@ -2115,7 +2287,7 @@ export function register(on, options = {}) {
         children: noteBoxChildren,
       })
 
-      // Clean utility row: You choose (silent delegation) · Unclear · Skip
+      // Quiet utility row: Don't care / You choose (y) · Unclear (q) · Skip (s) · 👎 (x)
       const utilityRow = Box({
         flexDirection: 'row',
         flexWrap: 'wrap',
@@ -2123,7 +2295,8 @@ export function register(on, options = {}) {
         children: [
           Button({
             key: 'pick-delegate',
-            label: 'You choose',
+            label: belief ? "Don't care" : 'You choose',
+            hotkey: 'y',
             plain: true,
             dimColor: true,
             onPress: async () => {
@@ -2133,6 +2306,7 @@ export function register(on, options = {}) {
           Button({
             key: 'pick-unclear',
             label: 'Unclear',
+            hotkey: 'q',
             plain: true,
             dimColor: true,
             onPress: async () => {
@@ -2142,10 +2316,21 @@ export function register(on, options = {}) {
           Button({
             key: 'pick-skip',
             label: 'Skip',
+            hotkey: 's',
             plain: true,
             dimColor: true,
             onPress: async () => {
               await recordAnswer($, cardId, 'skip')
+            },
+          }),
+          Button({
+            key: 'pick-downvote',
+            label: '👎',
+            hotkey: 'x',
+            plain: true,
+            dimColor: true,
+            onPress: async () => {
+              await recordAnswer($, cardId, 'downvote')
             },
           }),
         ],
