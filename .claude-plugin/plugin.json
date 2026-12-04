@@ -1,6 +1,6 @@
 {
   "name": "assumption-pulse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Real-time atomic two-pole assumption cards surfaced via $.model.fork while Claude works, with passive divergence whispers and pull-tool affordance.",
   "license": "MIT",
   "author": { "name": "trom" },

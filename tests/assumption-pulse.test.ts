@@ -1403,3 +1403,49 @@ test('first-turn nothing-to-fork falls back to $.model.complete, stops when idle
   await clock.advance(45_000)
   expect(completeCalls).toBe(completesAfterTurn)
 })
+
+test('session.state busy keeps probes firing every <= 5s with low-effort fork and auto-fallback on cache miss', async ($, on) => {
+  const { clock } = setupBaseStubs(on)
+  const seenEfforts: Array<string | undefined> = []
+
+  on('session.state', (_$: any, e: any) => ({ status: e.status }))
+  on('model.fork', (_$: any, e: any) => {
+    seenEfforts.push(e.effort)
+    const idx = seenEfforts.length
+    // Simulate cache rewrite on fork #2 to verify auto-fallback drops effort on fork #3
+    const usage =
+      idx === 2
+        ? { input_tokens: 50, output_tokens: 80, cache_read_input_tokens: 200, cache_creation_input_tokens: 12000 }
+        : { input_tokens: 50, output_tokens: 80, cache_read_input_tokens: 12000, cache_creation_input_tokens: 100 }
+    const topics = [
+      { claim: 'Cable stack resistance profiles differ across gym brands.', counterClaim: 'Cable machines feel identical regardless of pulley ratio.', fp: 'cable machine brands', io: 'track machine brand per gym' },
+      { claim: 'Lifters switch gyms mid-week during travel.', counterClaim: 'Lifters train at one fixed home gym all year.', fp: 'multi gym travel', io: 'support multiple saved gym profiles' },
+      { claim: 'Partial reps count toward working set volume.', counterClaim: 'Only full-range reps count toward set volume.', fp: 'partial rep tracking', io: 'add partial rep input field' },
+    ]
+    const spec = topics[(idx - 1) % topics.length]
+    return {
+      value: {
+        isAnswered: true,
+        text: JSON.stringify({ cards: [makeCardJson({ claim: spec.claim, counterClaim: spec.counterClaim, fingerprint: spec.fp, ifOther: spec.io })] }),
+        usage,
+      },
+    }
+  })
+
+  await $.session.start({ surface: 'desktop', isInteractive: true, cwd: '/work' })
+  // Session becomes busy (even without turn.start, e.g. mid-turn reload or background agent)
+  await $.session.state({ status: 'busy' })
+  await clock.advance(11_000)
+
+  // Should have fired at t=0, t=5s, t=10s (>= 3 probes within 11s)
+  expect(seenEfforts.length).toBeGreaterThanOrEqual(3)
+  expect(seenEfforts[0]).toBe('low')
+  expect(seenEfforts[1]).toBe('low')
+  expect(seenEfforts[2]).toBeUndefined()
+
+  // Transition to idle -> stops probing
+  await $.session.state({ status: 'idle' })
+  const countAtIdle = seenEfforts.length
+  await clock.advance(30_000)
+  expect(seenEfforts.length).toBe(countAtIdle)
+})

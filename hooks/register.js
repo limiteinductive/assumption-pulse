@@ -20,15 +20,15 @@ import {
 const PANE_ID = 'assumption-pulse'
 const TOOL_NAME_FALLBACK = 'mcp__assumption-pulse__check_assumptions'
 
-// Aggressive continuous-flow tuning ("spam while working", zero burn when idle)
+// Aggressive continuous-flow tuning (<= 5s cadence while active, zero burn when idle)
 const TOOL_FORK_INTERVAL = 2
-const HEARTBEAT_INTERVAL_MS = 4_000
-const MIN_FORK_COOLDOWN_MS = 6_000
-const REFILL_COOLDOWN_MS = 2_000
+const HEARTBEAT_INTERVAL_MS = 2_500
+const MIN_FORK_COOLDOWN_MS = 5_000
+const REFILL_COOLDOWN_MS = 1_500
 const HEARTBEAT_TARGET_PENDING = 4
 const MAX_CARDS_PER_FORK = 3
-const EMPTY_BACKOFF_MS = [8_000, 16_000, 30_000]
-const FORK_TIMEOUT_MS = 45_000
+const EMPTY_BACKOFF_MS = [8_000, 15_000, 25_000]
+const FORK_TIMEOUT_MS = 20_000
 const ANSWER_LOCK_MS = 300
 const LOG_PAGE_SIZE = 12
 const MAX_RECENT_EVENTS = 18
@@ -67,8 +67,10 @@ let turnIndex = 0
 let toolStepCount = 0
 let toolsThisTurn = 0
 let turnActive = false
+let sessionBusy = false
 let activeSubagentTurns = 0
 let activeToolCalls = 0
+let useLowEffortFork = true
 let lastForkAt = -Infinity
 let lastForkStep = 0
 let forkInFlight = false
@@ -151,7 +153,7 @@ function abortActiveAutoFork() {
 }
 
 function isAgentWorking() {
-  return turnActive || activeToolCalls > 0 || activeSubagentTurns > 0
+  return sessionBusy || turnActive || activeToolCalls > 0 || activeSubagentTurns > 0
 }
 
 function resetSessionState() {
@@ -168,8 +170,10 @@ function resetSessionState() {
   toolStepCount = 0
   toolsThisTurn = 0
   turnActive = false
+  sessionBusy = false
   activeSubagentTurns = 0
   activeToolCalls = 0
+  useLowEffortFork = true
   lastForkAt = -Infinity
   lastForkStep = 0
   forkInFlight = false
@@ -439,6 +443,8 @@ async function focusElementSafe($, key) {
 
 function effectiveCooldownMs(reason) {
   const base = reason === 'refill' ? REFILL_COOLDOWN_MS : MIN_FORK_COOLDOWN_MS
+  // Never back off past 5s when the queue is completely empty and Claude is active
+  if (pending.length === 0) return base
   if (consecutiveEmptyForks <= 0) return base
   const idx = Math.min(EMPTY_BACKOFF_MS.length - 1, consecutiveEmptyForks - 1)
   return Math.max(base, EMPTY_BACKOFF_MS[idx])
@@ -582,8 +588,24 @@ async function runFork($, reason, { force = false } = {}) {
       abortTimer = null
     }
 
-    let reply = await $.model.fork({ prompt }, { signal: ac.signal })
+    const forkReq = useLowEffortFork ? { prompt, effort: 'low' } : { prompt }
+    let reply = await $.model.fork(forkReq, { signal: ac.signal })
     let usedFallbackComplete = false
+
+    // If low-effort caused a full-transcript cache rewrite on a model without per-message effort,
+    // drop effort for subsequent forks so prompt cache hits stay near 100%.
+    if (
+      useLowEffortFork &&
+      reply &&
+      reply.isAnswered &&
+      reply.usage &&
+      stats.forksRun > 0 &&
+      Number(reply.usage.cache_creation_input_tokens ?? 0) > 4_000 &&
+      Number(reply.usage.cache_creation_input_tokens ?? 0) >
+        Number(reply.usage.cache_read_input_tokens ?? 0) * 2
+    ) {
+      useLowEffortFork = false
+    }
 
     // First-turn fallback: $.model.fork returns 'nothing-to-fork' before turn 1 completes.
     // Fall back to $.model.complete on the session's own model so cards pop immediately on turn 1.
@@ -1141,6 +1163,24 @@ export function register(on, options = {}) {
     return next(e)
   })
 
+  on('session.state', async ($, e, next) => {
+    if (e.status === 'busy') {
+      sessionBusy = true
+      if (!userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
+        requestAutoFill($, 'session-busy')
+      }
+    } else if (e.status === 'idle') {
+      sessionBusy = false
+      if (!isAgentWorking()) {
+        refillWanted = false
+        cancelNextEligibleTimer()
+      }
+    } else if (e.status === 'waiting') {
+      sessionBusy = false
+    }
+    return next(e)
+  })
+
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) {
       activeSubagentTurns += 1
@@ -1243,6 +1283,10 @@ export function register(on, options = {}) {
     if (typeof e.text === 'string' && e.text.trim()) {
       currentUserPrompt = e.text.trim()
       recordEvent('User: ' + e.text.replace(/\s+/g, ' ').slice(0, 96))
+      consecutiveEmptyForks = 0
+      if (isAgentWorking() && !userDismissedPane && pending.length < HEARTBEAT_TARGET_PENDING) {
+        requestAutoFill($, 'prompt-submit')
+      }
     }
 
     const whisper = buildWhisper(answered)
