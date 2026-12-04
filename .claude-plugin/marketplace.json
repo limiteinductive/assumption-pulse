@@ -1,5 +1,6 @@
 {
   "name": "assumption-pulse",
+  "description": "Live hidden-assumption cards in a side pane while Claude works.",
   "owner": { "name": "limiteinductive" },
   "plugins": [
     {

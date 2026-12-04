@@ -1,51 +1,132 @@
 # Assumption Pulse
 
-A Claude Code Mod for **Claude Desktop (Code tab)**, **Claude Code CLI**, and **VS Code** that keeps you actively synced while an agent works—excavating the **non-obvious hidden assumptions** underneath what the agent is doing, without heavy steering.
+A Claude Code Mod for **Claude Desktop (Code tab)**, **Claude Code CLI**, and **VS Code** that keeps you in sync while Claude works—surfacing the **hidden assumptions** underneath what the agent is doing as quick side-pane cards, without blocking or micromanaging the run.
 
-## What it does
+```text
+Queue (3)   Log (8)
 
-- **Continuous assumption excavation (`$.model.fork` + first-turn fallback)**: Keeps cards flowing continuously while Claude is actively working—on turn start (falling back to `$.model.complete` before the first fork snapshot exists), every 2 tool calls, every 4s heartbeat (including during 5+ minute builds, silent thinking, and subagent runs), and refilling immediately as you answer—with zero background burn once Claude goes idle or if you dismiss the pane.
-- **Belief-first, one level deeper**: ~75–80% of cards are **Belief cards**—declarative, falsifiable assumptions excavated one level below surface micro-decisions (e.g. hidden runtime bets, unspoken user mental models, durability horizon premises)—with occasional **Decision cards** (`A` vs `B`) only for irreducible branch points.
-- **8-dimension, 40-lens ontology + 3-altitude rotation**: Sweeps across `mechanism` (runtime/API/codebase bets), `behavior` (user/workflow bets), and `frame` (goal/bottleneck/hack-vs-shortcut-vs-long-term bets) using an 8-bag dimension sampler + counterfactual (`ifOther`) deduplication.
-- **Anti-agree-spamming via PRD polarity balancing**: Every belief card carries both a positive `claim` and a positive rival `counterClaim` (never clumsy `"NOT"` negations). Video-game pseudo-random distribution (PRD) alternates whether aligning with the agent means clicking **Agree** or **Disagree** (never 3× in a row), keeping `agent assumed` tucked calmly in the Log.
-- **Clean, low-guilt side pane**: Up to 5 pending cards (auto-refills target 4 without evicting the card you're reading or annotating). Four equal-weight belief answers (**Agree**, **Disagree**, **Mixed**, **Don't know**), non-destructive multi-line **Note** (auto-focused), **Unclear**, **Skip**, 300ms anti-double-tap lock, 1-step **Undo**, and inline **Edit** (or **Restore**) on past cards in the paginated **Log**.
-- **Passive affordance (Option D)**: Silent agreements and `You choose` stay quietly in the ledger. Only divergences, `Mixed`/`Depends`, `Don't know`, `Unclear`, noted cards, or edited answers emit a single consumed-once whisper at the next tool boundary (or `prompt.submit`), pointing Claude to the optional `check_assumptions` pull tool.
-- **Opt-in offline eval log**: Enable `evalLog` in `/config` to write per-session fork probes and reactions to `~/.claude/assumption-pulse-eval-<session>.jsonl`.
+‹ 1 of 3 ›
+You'll install builds on your phone over USB from this Mac.
+Installed adb and platform-tools for USB deployment
 
-## Usage
+[ Agree (a) ]  [ Disagree (b) ]
+[ Mixed (d) ]  [ Don't know (k) ]
 
-### Try it in the CLI
+Unclear   Note   Skip
+```
+
+- **Zero friction:** Answering is optional. Claude never pauses waiting for you.
+- **Passive feedback:** Silent agreements stay out of Claude's way. Only divergences, `Mixed`, `Don't know`, `Unclear`, notes, or edits send a brief one-time whisper to Claude at the next tool boundary.
+- **Active while working, silent when idle:** Cards stream in continuously during active turns (including first turns, long builds, and subagent runs) and stop immediately once Claude finishes—or if you close the pane.
+
+---
+
+## Quick Start
+
+> **Requires:** Claude Code / Claude Desktop with Mods support (tested on `v2.1.334`).
+
+### Option 1: One-line install (recommended)
+
+Run in your terminal (installs for Claude Desktop Code tab, CLI, and VS Code):
+
 ```bash
+claude plugin install assumption-pulse --marketplace limiteinductive/assumption-pulse
+```
+
+If you already have a Claude Desktop or CLI session open, run `/reload-plugins` to load it immediately.
+
+### Option 2: Install from inside a Claude session
+
+```text
+/plugin marketplace add limiteinductive/assumption-pulse
+/plugin install assumption-pulse@assumption-pulse
+/reload-plugins
+```
+
+### Option 3: Try locally without installing
+
+```bash
+git clone https://github.com/limiteinductive/assumption-pulse.git
 claude --plugin-dir ./assumption-pulse
 ```
 
-### Install (Claude Desktop Code tab or CLI)
-```
-/plugin install assumption-pulse --marketplace limiteinductive/assumption-pulse
-```
-Run `/reload-plugins` if a session is already open.
+---
 
-### Commands
-- `/assumptions` — Open the side pane (works even mid-turn)
-- `/assumptions probe` — Trigger an assumption probe immediately
-- `/assumptions stats` — Print session telemetry (forks, cache tokens, divergence rate, avg answer time)
-- `/assumptions clear` — Clear the pending queue
+## Your First 60 Seconds
 
-### Pane controls & hotkeys (when pane is focused)
-- `a` / `b` — **Agree** / **Disagree** (on belief cards) or pick pole **A** / **B** (on decision cards)
-- `d` — **Mixed** (belief) / **Depends** (decision)
-- `k` — **Don't know** (haven't decided or unsure — tells Claude not to assume silently)
-- **Unclear** — wording needs clarification
-- **Note** — opens a full-width multi-line note box (auto-focused); saves onto the pending card and carries through whichever stance you pick next
-- **Skip** — moves to Log archive (**Restore** brings it back to the front of the queue)
-- **Undo** — reverts the last answer right beside the confirmation receipt
-- **Log → Edit** — change your stance or note on any previously answered card (re-arms the passive whisper to Claude if changed)
+1. **Give Claude a normal task.** As soon as Claude starts working, the **Assumptions** side pane opens with short, falsifiable claims about what the current approach is assuming (or open it manually anytime with `/assumptions`).
+2. **React with one click or key.** Pick **Agree**, **Disagree**, **Mixed**, or **Don't know**—or add a **Note** for nuance.
+3. **Stay in flow.**
+   - Changed your mind? Click **Undo** right beside the confirmation, or switch to the **Log** tab and hit **Edit** on any past card.
+   - Don't care about a card? Hit **Skip** (it moves to **Log**, where you can **Restore** it later).
+   - Want quiet? Close the pane—it won't reopen automatically until you run `/assumptions`.
+
+---
+
+## Controls & What Each Answer Does
+
+| Control | Key | Meaning | Tells Claude? |
+| --- | --- | --- | --- |
+| **Agree** / **Disagree** | `a` / `b` | Confirm or reject the claim (or pick pole A / B on decision cards) | Only if you disagree with what Claude assumed |
+| **Mixed** / **Depends** | `d` | True in some situations, nuanced | Yes (once) |
+| **Don't know** | `k` | Undecided or unsure—don't silently assume | Yes (once) |
+| **Unclear** | — | Wording needs clarification | Yes (once) |
+| **Note** | — | Opens a focused multi-line note box; attaches to the card and carries into whichever stance you pick | Yes (once) |
+| **Skip** | — | Moves the card to **Log** (can be **Restore**d later) | No |
+| **Undo** | — | Reverts the last answer and puts the card back on screen | — |
+| **Log → Edit** | — | Change your stance or note on any answered card | Yes (re-arms whisper if changed) |
+| **You choose** *(decision cards)* | — | Delegate a branch choice back to Claude | No |
+
+*Tip: On macOS, because **Note** captures keyboard focus automatically, you can use macOS Dictation directly inside the note box.*
+
+---
+
+## Slash Commands
+
+| Command | What it does |
+| --- | --- |
+| `/assumptions` | Open (or reopen) the side pane—works even mid-turn |
+| `/assumptions probe` | Generate fresh assumption cards immediately |
+| `/assumptions stats` | Show session stats (forks run, prompt-cache reuse, divergence rate, avg answer time) |
+| `/assumptions clear` | Clear the pending queue |
+
+---
+
+## Updating & Uninstalling
+
+```bash
+# Update to the latest version (then run /reload-plugins or restart)
+claude plugin update assumption-pulse@assumption-pulse
+
+# Uninstall
+claude plugin uninstall assumption-pulse@assumption-pulse
+```
+
+---
+
+## Optional Configuration
+
+Enable the offline per-session JSONL evaluation log (`~/.claude/assumption-pulse-eval-<session>.jsonl`) via `/config` or:
+
+```bash
+claude plugin configure assumption-pulse@assumption-pulse
+```
+
+---
+
+## How It Works
+
+- **Prompt-cache-friendly excavation (`$.model.fork` + first-turn fallback):** Periodically forks the active session model (reusing the main prompt cache) every 2 tool starts, on a 4s heartbeat during active turns / long tool calls / subagents, and on answer refills—falling back to `$.model.complete` on turn 1 before a fork snapshot exists.
+- **Belief-first, one level deeper:** ~75–80% of cards are **Belief cards**—declarative, user-judgeable assumptions beneath surface code choices (runtime bets, user mental models, durability horizon)—with occasional **Decision cards** (`A` vs `B`) for irreducible branch points.
+- **8-dimension, 40-lens ontology + 3-altitude rotation:** Rotates across `mechanism`, `behavior`, and `frame` altitudes and 8 assumption dimensions with counterfactual (`ifOther`) deduplication so cards stay diverse and non-repetitive.
+- **Anti-agree-spamming (PRD polarity balancing):** Every belief card has both a positive `claim` and positive rival `counterClaim` (no clumsy `"NOT"` negations). Pseudo-random balancing ensures aligning with Claude alternates between **Agree** and **Disagree** (never 3× in a row), keeping `agent assumed` tucked in the **Log**.
+- **Passive affordance (`check_assumptions`):** Notable reactions emit a single consumed-once whisper at the next tool call or prompt, pointing Claude to the optional `check_assumptions` tool if it wants full details.
+
+---
 
 ## Development & Tests
 
-Tested on Claude Code v2.1.334.
-
 ```bash
-claude plugin validate ./assumption-pulse
-cd ./assumption-pulse && claude plugin test
+claude plugin validate .
+claude plugin test
 ```
